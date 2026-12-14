@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
     const API = '/ollama-console'
 
     // Shown in the panel footer so a stale browser bundle is obvious at a glance.
-    const BUILD = 'v8-async-2026-12-05'
+    const BUILD = 'v9-swap-2026-12-05'
 
     // The footer button and the overlay panel live in two different slots, so
     // they cannot share React state. This tiny bus is the whole coupling.
@@ -189,6 +189,30 @@ window.__ModuleLoader__.load({
     async function fetchPrompts() {
       const response = await fetchTimed(`${API}/prompts`, { cache: 'no-store' }, 10000)
       return readJson(response, '读取提示词')
+    }
+
+    /**
+     * Set the thinking switch. It rides the prompts route as action:'thinking'
+     * because both settings live in the same directory the adapter reads, and
+     * one route keeps the host's surface small.
+     */
+    async function postThinking(mode) {
+      const response = await fetchTimed(`${API}/prompts`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'thinking', mode }),
+      }, 15000)
+      return readJson(response, '设置思考模式')
+    }
+
+    /** Swap VRAM to one model; the host evicts the others first. */
+    async function postSelectModel(name) {
+      const response = await fetchTimed(`${API}/models`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name }),
+      }, 180000)
+      return readJson(response, '切换模型')
     }
 
     /**
@@ -459,6 +483,13 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState('')
       const [log, setLog] = useState('')
       const [notice, setNotice] = useState('')
+      // Which model the picker points at. Kept separate from `status` so a poll
+      // landing mid-selection cannot yank the user's choice back.
+      const [picked, setPicked] = useState('')
+      const [swapping, setSwapping] = useState(false)
+      // Optimistic local copy of the thinking switch; the poll refreshes it, but
+      // clicking a button must flip the highlight immediately, not 5 s later.
+      const [thinking, setThinking] = useState('auto')
       const mounted = useRef(true)
       const polling = useRef(false)
 
@@ -481,7 +512,11 @@ window.__ModuleLoader__.load({
         polling.current = true
         try {
           const data = await fetchStatus()
-          if (mounted.current) setStatus(data)
+          if (mounted.current) {
+            setStatus(data)
+            // Follow the file, so a hand edit or another tab shows up here.
+            if (typeof data?.thinking === 'string') setThinking(data.thinking)
+          }
         } catch (error) {
           if (mounted.current) setStatus({ error: String(error && error.message ? error.message : error) })
         } finally {
@@ -496,6 +531,16 @@ window.__ModuleLoader__.load({
         const timer = setInterval(refresh, 5000)
         return () => clearInterval(timer)
       }, [open, refresh])
+
+      // Seed the picker with whatever is resident, once, so opening the panel
+      // shows the current model instead of an empty dropdown. Deliberately
+      // guarded by `!picked`: after the user picks something the 5 s poll must
+      // not overwrite their choice.
+      useEffect(() => {
+        if (picked) return
+        const resident = Array.isArray(status?.models) ? status.models[0] : null
+        if (resident && resident.name) setPicked(resident.name)
+      }, [status, picked])
 
       const act = useCallback(async (verb) => {
         console.log(`[ollama-console] act(${verb}) build=${BUILD}`)
@@ -519,6 +564,62 @@ window.__ModuleLoader__.load({
         setTimeout(() => { void refresh() }, 1500)
       }, [refresh])
 
+      /** Flip the thinking switch; optimistic so the highlight moves at once. */
+      const setThinkingMode = useCallback(async (mode) => {
+        const previous = thinking
+        setThinking(mode)
+        setBusy(`thinking:${mode}`)
+        try {
+          const result = await postThinking(mode)
+          if (!mounted.current) return
+          if (typeof result?.thinking === 'string') setThinking(result.thinking)
+          setNotice(`思考模式：${
+            result.thinking === 'on' ? '开' : result.thinking === 'off' ? '关' : '自动'
+          }（下一条消息生效）`)
+          setLog('')
+        } catch (error) {
+          if (!mounted.current) return
+          setThinking(previous)
+          setLog(`设置思考模式失败：${error && error.message ? error.message : error}`)
+        } finally {
+          setBusy('')
+        }
+      }, [thinking])
+
+      /**
+       * Swap VRAM to the picked model. Unlike act() this one *does* wait for the
+       * host: the whole operation is evict-then-load, and the only honest moment
+       * to say "done" is when the host has confirmed the new model is resident.
+       */
+      const swapTo = useCallback(async () => {
+        const target = picked
+        if (!target) return
+        setSwapping(true)
+        setLog(`正在切换到 ${target}：先卸载其他模型，等显存释放，再加载…`)
+        try {
+          const result = await postSelectModel(target)
+          const resident = Array.isArray(result.models) ? result.models.map(m => m.name) : []
+          const parts = [`已切换到 ${result.selected}`]
+          if (Array.isArray(result.unloaded) && result.unloaded.length) {
+            parts.push(`卸载 ${result.unloaded.join(', ')}`)
+          }
+          if (result.evictedInTime === false && Array.isArray(result.stillResident) && result.stillResident.length) {
+            parts.push(`警告：${result.stillResident.join(', ')} 未能及时释放显存`)
+          }
+          parts.push(`当前常驻 ${resident.join(', ') || '无'}`)
+          setLog(parts.join(' · '))
+          setNotice(`已切换到 ${result.selected}`)
+        } catch (error) {
+          const message = error && error.message ? error.message : String(error)
+          console.error('[ollama-console] swap failed:', error)
+          setLog(`切换失败：${message}`)
+          setNotice('')
+        } finally {
+          setSwapping(false)
+          void refresh()
+        }
+      }, [picked, refresh])
+
       if (!open) return null
 
       const ollamaUp = Boolean(status?.ollama?.up)
@@ -526,6 +627,7 @@ window.__ModuleLoader__.load({
       const anyUp = ollamaUp || adapterUp
       const gpu = status?.gpu
       const models = Array.isArray(status?.models) ? status.models : []
+      const installed = Array.isArray(status?.installed) ? status.installed : []
 
       return h('div', { style: styles.overlay, onClick: () => setOpen(false) },
         h('div', { style: { ...styles.card, width: 560 }, onClick: e => e.stopPropagation() },
@@ -588,6 +690,77 @@ window.__ModuleLoader__.load({
                       fmtSize(model.sizeVram || model.size) || null,
                     ].filter(Boolean).join(' · ')),
                 )),
+          ),
+
+          // The swap control. 8 GB of VRAM holds one 3 GB model plus its KV
+          // cache, not two, so "pick a model" is really "replace what's loaded".
+          // The host does the evict-then-wait-then-load dance; this only asks.
+          h('div', { style: styles.section },
+            h('div', { style: { ...styles.label, marginBottom: 6 } }, '选取模型'),
+            installed.length === 0
+              ? h('div', { style: { opacity: 0.5, fontSize: 12 } },
+                  ollamaUp ? '读取模型列表失败' : 'Ollama 未运行')
+              : h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+                  h('select', {
+                    style: { ...styles.select, flex: '1 1 auto' },
+                    value: picked,
+                    disabled: swapping || Boolean(busy),
+                    onChange: e => setPicked(e.target.value),
+                  },
+                    h('option', { value: '' }, '— 选择要加载的模型 —'),
+                    installed.map(model => h('option', { key: model.name, value: model.name },
+                      [
+                        model.name,
+                        model.parameterSize || null,
+                        model.quantization || null,
+                        fmtSize(model.size) || null,
+                      ].filter(Boolean).join(' · '))),
+                  ),
+                  h('button', {
+                    type: 'button', style: styles.btn(true),
+                    disabled: swapping || Boolean(busy) || !picked,
+                    onClick: swapTo,
+                  }, swapping ? '切换中…' : '切换'),
+                ),
+            h('div', { style: styles.hint },
+              swapping
+                ? '正在卸载其他模型并等待显存释放，冷盘加载可能要几十秒…'
+                : '切换会先卸载其他已加载模型，避免两个模型抢显存被挤到 CPU'),
+          ),
+
+          // Thinking switch. Qwen3.5 spends the whole budget in `thinking` and
+          // returns empty content when it is on, so this is the difference
+          // between a reply and an apparent hang — worth a permanent control,
+          // not a hidden config file.
+          h('div', { style: styles.section },
+            h('div', { style: { ...styles.label, marginBottom: 6 } }, '思考模式'),
+            h('div', { style: { display: 'flex', gap: 6 } },
+              [
+                ['auto', '自动', '文本模型关思考，视觉模型开思考'],
+                ['on', '开', '所有模型都思考（可能回空内容）'],
+                ['off', '关', '所有模型都不思考'],
+              ].map(([value, text, tip]) => h('button', {
+                key: value,
+                type: 'button',
+                title: tip,
+                style: {
+                  ...styles.smallBtn,
+                  flex: '1 1 0',
+                  padding: '6px 10px',
+                  ...(thinking === value
+                    ? { background: 'rgba(36,123,191,0.28)', borderColor: 'rgba(36,123,191,0.9)', fontWeight: 600 }
+                    : {}),
+                },
+                disabled: Boolean(busy),
+                onClick: () => setThinkingMode(value),
+              }, text)),
+            ),
+            h('div', { style: styles.hint },
+              thinking === 'auto'
+                ? '当前：自动 — qwen3.5 文本族关闭思考，qwen3-vl 视觉族开启'
+                : thinking === 'on'
+                  ? '当前：强制开启 — 若回复为空，说明思考吃满了 token 预算'
+                  : '当前：强制关闭 — 视觉模型可能返回空内容'),
           ),
 
           log ? h('div', { style: styles.log }, log) : null,

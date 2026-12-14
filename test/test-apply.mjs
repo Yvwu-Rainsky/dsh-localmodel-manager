@@ -60,8 +60,8 @@ const getRoute = () => routes.get('/ollama-console/prompts')
 // 调用方通过 call(route, payload, 'POST') 指定。
 const postRoute = () => routes.get('/ollama-console/prompts')
 
-await test('apply 注册了 5 条路由', () => {
-  assert.equal(routes.size, 5, [...routes.keys()].join(', '))
+await test('apply 注册了 6 条路由', () => {
+  assert.equal(routes.size, 6, [...routes.keys()].join(', '))
 })
 
 await test('保留原有 status/start/stop', () => {

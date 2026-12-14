@@ -1,10 +1,13 @@
 /**
  * Host half of the Ollama console bundle.
  *
- * Serves three routes the Client half calls:
- *   GET  /ollama-console/status  -> health of both ports + loaded models
+ * Serves these routes for the Client half:
+ *   GET  /ollama-console/status  -> health of both ports, installed + resident models
  *   POST /ollama-console/start   -> runs the keep-alive script in OLLAMA_HOME (idempotent)
  *   POST /ollama-console/stop    -> kills ollama.exe and the adapter node process
+ *   POST /ollama-console/models  -> load one model into VRAM, evicting the others first
+ *   GET/POST /ollama-console/prompts -> per-model system prompt store (plain .txt files)
+ *   POST /ollama-console/open    -> open a prompt file or its folder in the OS
  *
  * Every route answers JSON. Ports are probed with node:net so status never
  * depends on the Ollama API being healthy.
@@ -68,6 +71,19 @@ function log(message) {
 const PORT_TIMEOUT_MS = 700
 const HTTP_TIMEOUT_MS = 1500
 
+/**
+ * Loading a 3 GB model off a cold disk takes tens of seconds, so the load and
+ * unload calls get a far larger deadline than a status read. The panel holds its
+ * own 3-minute client timeout for the same reason.
+ */
+const MODEL_TIMEOUT_MS = 120_000
+
+/** How long to wait for Ollama to actually drop a model out of /api/ps. */
+const UNLOAD_WAIT_MS = 20_000
+
+/** Matches OLLAMA_KEEP_ALIVE in ensure-running.ps1 so a load does not outlive it. */
+const DEFAULT_KEEP_ALIVE = '30m'
+
 /** Resolve true when something accepts TCP on the port. */
 function probePort(port) {
   return new Promise(resolve => {
@@ -108,6 +124,170 @@ async function readPs() {
   } catch (error) {
     return { models: [], error: error instanceof Error ? error.message : String(error) }
   }
+}
+
+/**
+ * Ask Ollama which models are installed on disk, newest first.
+ *
+ * Separate from readPs(): that one reports what is resident in VRAM right now,
+ * this one reports what could be loaded. The picker needs both.
+ */
+async function readTags() {
+  try {
+    const response = await fetch(`http://127.0.0.1:${OLLAMA_PORT}/api/tags`, {
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    })
+    if (!response.ok) return { models: [], error: `HTTP ${response.status}` }
+    const body = await response.json()
+    const models = Array.isArray(body?.models) ? body.models : []
+    return {
+      models: models.map(model => ({
+        name: model.name ?? model.model ?? 'unknown',
+        size: model.size ?? 0,
+        family: model.details?.family ?? '',
+        parameterSize: model.details?.parameter_size ?? '',
+        quantization: model.details?.quantization_level ?? '',
+        modifiedAt: model.modified_at ?? '',
+      })),
+    }
+  } catch (error) {
+    return { models: [], error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/**
+ * Ask Ollama to load a model and hold it for `keepAlive`.
+ *
+ * An empty /api/generate with no prompt is the documented way to warm a model:
+ * the response carries `done_reason: "load"` and no tokens are generated. Going
+ * through /api/generate rather than /v1/chat/completions keeps this independent
+ * of the adapter, which is what the panel is diagnosing.
+ */
+async function loadModel(name, keepAlive) {
+  const response = await fetch(`http://127.0.0.1:${OLLAMA_PORT}/api/generate`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: name, keep_alive: keepAlive }),
+    signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
+  })
+  const text = await response.text()
+  if (!response.ok) {
+    // Ollama answers 404 with {"error":"model 'x' not found"} for a typo.
+    let detail = text.trim()
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed.error === 'string') detail = parsed.error
+    } catch {
+      /* keep the raw text */
+    }
+    throw new Error(`加载 ${name} 失败 (HTTP ${response.status}): ${detail.slice(0, 300)}`)
+  }
+  return { ok: true, name, keepAlive }
+}
+
+/**
+ * Ask Ollama to evict a model now, rather than waiting out its keep-alive.
+ *
+ * `keep_alive: 0` on the model's own name is the documented unload request. A
+ * model that is already gone answers 404 and that is success, not failure.
+ */
+async function unloadModel(name) {
+  const response = await fetch(`http://127.0.0.1:${OLLAMA_PORT}/api/generate`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: name, keep_alive: 0 }),
+    signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
+  })
+  const text = await response.text()
+  if (response.status === 404) return { ok: true, name, alreadyGone: true }
+  if (!response.ok) {
+    let detail = text.trim()
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed.error === 'string') detail = parsed.error
+    } catch {
+      /* keep the raw text */
+    }
+    throw new Error(`卸载 ${name} 失败 (HTTP ${response.status}): ${detail.slice(0, 300)}`)
+  }
+  return { ok: true, name }
+}
+
+/**
+ * Poll /api/ps until none of `names` is resident, or the deadline passes.
+ *
+ * The unload call returns before the VRAM is actually free — the loader thread
+ * has to tear the model down first. Loading the next one immediately would then
+ * race it for the same 8 GB and push both onto the CPU, which is the exact
+ * failure this module exists to prevent. So wait for the proof, not the ack.
+ */
+async function waitUntilEvicted(names, deadlineMs = UNLOAD_WAIT_MS) {
+  if (!names.length) return { ok: true, resident: [] }
+  const wanted = new Set(names)
+  const started = Date.now()
+  for (;;) {
+    const ps = await readPs()
+    const still = ps.models.filter(model => wanted.has(model.name)).map(model => model.name)
+    if (!still.length) return { ok: true, resident: [] }
+    if (Date.now() - started >= deadlineMs) return { ok: false, resident: still }
+    await new Promise(resolve => setTimeout(resolve, 400))
+  }
+}
+
+/**
+ * Make `name` the one model in VRAM: evict everything else, wait until the
+ * memory is really free, then load it.
+ *
+ * Ollama's own OLLAMA_MAX_LOADED_MODELS=1 only evicts *after* the new model asks
+ * for room, so during the overlap both models are resident and the second one
+ * spills to CPU. Doing the eviction first is the difference between a 3 GB model
+ * that answers in 2 s and one that answers in 40 s.
+ */
+async function selectModel(name, keepAlive = DEFAULT_KEEP_ALIVE) {
+  const target = String(name || '').trim()
+  if (!target) throw new Error('模型名不能为空')
+
+  const before = await readPs()
+  if (before.error) throw new Error(`读取已加载模型失败: ${before.error}`)
+
+  // Ollama reports the same model under its bare name and under `:latest`
+  // depending on how it was pulled, so compare on the normalised tag or the
+  // target can end up in the evict list and be unloaded right before loading.
+  const same = (a, b) => normaliseTag(a) === normaliseTag(b)
+  const evict = before.models
+    .map(model => model.name)
+    .filter(resident => !same(resident, target))
+
+  const unloaded = []
+  for (const resident of evict) {
+    await unloadModel(resident)
+    unloaded.push(resident)
+  }
+
+  const evicted = await waitUntilEvicted(evict)
+  if (!evicted.ok) {
+    // Not fatal on its own — the load below may still succeed if the models fit
+    // together. Report it so the panel can say why it is slow instead of lying.
+    log(`select ${target}: 等待卸载超时，仍常驻 ${evicted.resident.join(', ')}`)
+  }
+
+  await loadModel(target, keepAlive)
+  const after = await readPs()
+  return {
+    ok: true,
+    selected: target,
+    unloaded,
+    evictedInTime: evicted.ok,
+    stillResident: evicted.resident,
+    models: after.models,
+  }
+}
+
+/** `qwen3.5:4b-q4_K_M` and `qwen3.5:4b-q4_K_M` are one model; `x` and `x:latest` too. */
+function normaliseTag(name) {
+  const text = String(name || '').trim().toLowerCase()
+  if (!text) return ''
+  return text.includes(':') ? text : `${text}:latest`
 }
 
 /** Ask NVIDIA for used and total VRAM in MiB; returns null when unavailable. */
@@ -313,6 +493,9 @@ function readPrompts() {
   }
 
   const doc = { enabled: !fs.existsSync(path.join(PROMPTS_DIR, 'off')), rules }
+  // Same document also carries the thinking switch: both live in this one
+  // directory and both are read by the adapter on every request.
+  doc.thinking = readThinking()
   if (errors.length) doc.error = `部分文件读取失败: ${errors.join('; ')}`
   return doc
 }
@@ -360,6 +543,36 @@ function setEnabled(enabled) {
   } else {
     fs.writeFileSync(marker, '', 'utf8')
   }
+}
+
+/**
+ * Thinking switch, stored as one line in prompts/thinking.mode.
+ *
+ * The adapter reads this file on every request, so a change lands on the next
+ * message with no restart. The file is deliberately NOT a .txt: the adapter
+ * treats every .txt in that directory as a prompt rule, so `thinking.txt`
+ * containing "off" would be injected into the system prompt as a sentence.
+ */
+const THINKING_MODES = ['auto', 'on', 'off']
+
+function readThinking() {
+  try {
+    const raw = fs.readFileSync(path.join(PROMPTS_DIR, 'thinking.mode'), 'utf8').trim().toLowerCase()
+    if (THINKING_MODES.includes(raw)) return raw
+  } catch {
+    /* missing file means auto */
+  }
+  return 'auto'
+}
+
+function writeThinking(mode) {
+  const wanted = String(mode || '').trim().toLowerCase()
+  if (!THINKING_MODES.includes(wanted)) {
+    throw new Error(`思考模式只能是 ${THINKING_MODES.join(' / ')}，收到「${mode}」`)
+  }
+  fs.mkdirSync(PROMPTS_DIR, { recursive: true })
+  fs.writeFileSync(path.join(PROMPTS_DIR, 'thinking.mode'), `${wanted}\n`, 'utf8')
+  return wanted
 }
 
 /** Open a path in the OS default handler (Notepad for .txt, Explorer for a dir). */
@@ -436,17 +649,26 @@ export function apply(ctx) {
       handler: async (request, response) => {
         if (!requireMethod(request, response, 'GET')) return
         try {
-          const [ollamaUp, adapterUp, ps, gpu] = await Promise.all([
+          const [ollamaUp, adapterUp, ps, tags, gpu] = await Promise.all([
             probePort(OLLAMA_PORT),
             probePort(ADAPTER_PORT),
             readPs(),
+            readTags(),
             readGpu(),
           ])
           sendJson(response, 200, {
             ollama: { port: OLLAMA_PORT, up: ollamaUp },
             adapter: { port: ADAPTER_PORT, up: adapterUp },
+            // `models` stays the resident list: older callers read it that way.
             models: ps.models,
             modelsError: ps.error ?? null,
+            // Everything on disk, so the picker can offer a model before it loads.
+            installed: tags.models,
+            installedError: tags.error ?? null,
+            keepAlive: DEFAULT_KEEP_ALIVE,
+            // Read from disk each poll so the panel never shows a stale switch
+            // after the file was edited by hand.
+            thinking: readThinking(),
             gpu,
             checkedAt: Date.now(),
           })
@@ -483,6 +705,44 @@ export function apply(ctx) {
           log(`stop -> ${result.ok ? 'ok' : 'failed'}: ${result.output.replace(/\s+/g, ' ').slice(0, 200)}`)
         })
         sendJson(response, 202, { ok: true, accepted: 'stop', note: '已在后台执行，稍后看状态' })
+      },
+    })
+
+    // Swap VRAM to exactly one model. This is the whole point of the module:
+    // 8 GB cannot hold two 3 GB models plus their KV cache, and Ollama's own
+    // MAX_LOADED_MODELS=1 only evicts *after* the newcomer asks for room, so
+    // both end up resident and the second spills to CPU. Evicting first, and
+    // waiting until /api/ps confirms the memory is free, is what keeps a swap
+    // at seconds instead of a minute.
+    const disposeModels = ctx.webServer.register({
+      kind: 'exact',
+      path: '/ollama-console/models',
+      handler: async (request, response) => {
+        if (!requireMethod(request, response, 'POST')) return
+        const body = await readJsonBody(request)
+        const name = typeof body?.name === 'string' ? body.name.trim() : ''
+        if (!name) {
+          sendJson(response, 400, { ok: false, error: '缺少 name 字段' })
+          return
+        }
+        const keepAlive = typeof body?.keepAlive === 'string' && body.keepAlive
+          ? body.keepAlive
+          : DEFAULT_KEEP_ALIVE
+        try {
+          const result = await selectModel(name, keepAlive)
+          log(
+            `select ${result.selected}: 卸载 ${result.unloaded.length} 个` +
+            `, 常驻 ${result.models.map(model => model.name).join(', ') || '无'}`,
+          )
+          sendJson(response, 200, result)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          log(`select ${name} -> failed: ${message}`)
+          // 404 is the honest code for "no such model"; anything else is a
+          // real failure and should not look like a bad request.
+          const status = /not found|不存在|没有找到/i.test(message) ? 404 : 500
+          sendJson(response, status, { ok: false, error: message })
+        }
       },
     })
 
@@ -539,6 +799,9 @@ export function apply(ctx) {
             deleteRule(body.model)
           } else if (action === 'toggle') {
             setEnabled(body.enabled !== false)
+          } else if (action === 'thinking') {
+            const applied = writeThinking(body.mode)
+            log(`thinking -> ${applied}`)
           } else {
             const file = writeRule(body)
             log(`wrote ${file}`)
@@ -602,6 +865,7 @@ export function apply(ctx) {
       disposeStatus()
       disposeStart()
       disposeStop()
+      disposeModels()
       disposePrompts()
       disposeOpenPrompts()
     }
