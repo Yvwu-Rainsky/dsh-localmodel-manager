@@ -290,5 +290,12 @@ test('预览有长度上限，不会渲染 33KB', () => {
   assert.match(source, /PREVIEW_CHARS/)
 })
 
+test('备注输入不被轮询覆盖（noteLoadedFor 守卫）', () => {
+  // 每 5 秒的 /status 会换一个新的 modelNotes 对象；没有守卫时 effect 会
+  // 把输入框重置成已保存的值，用户打字打到一半就没了。
+  assert.match(source, /noteLoadedFor\.current === picked/)
+  assert.match(source, /setNoteDraft\(/)
+})
+
 console.log(`\n  ${pass} passed, ${fail} failed`)
 process.exit(fail === 0 ? 0 : 1)

@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
     const API = '/ollama-console'
 
     // Shown in the panel footer so a stale browser bundle is obvious at a glance.
-    const BUILD = 'v10-strata-dot-2026-12-18'
+    const BUILD = 'v11-note-draft-2026-12-25'
 
     // The footer button and the overlay panel live in two different slots, so
     // they cannot share React state. This tiny bus is the whole coupling.
@@ -698,6 +698,10 @@ window.__ModuleLoader__.load({
       const [swapping, setSwapping] = useState(false)
       // Note draft for the picked model; reloaded from status when the pick changes.
       const [noteDraft, setNoteDraft] = useState('')
+      // The model whose saved note was last loaded into the box. Without this
+      // guard every 5 s poll replaces the draft with the stored value and wipes
+      // whatever the user is still typing.
+      const noteLoadedFor = useRef('')
       // Optimistic local copy of the thinking switch; the poll refreshes it, but
       // clicking a button must flip the highlight immediately, not 5 s later.
       const [thinking, setThinking] = useState('auto')
@@ -760,6 +764,8 @@ window.__ModuleLoader__.load({
 
       // Keep the note box in sync with the picked model and the latest status.
       useEffect(() => {
+        if (noteLoadedFor.current === picked) return
+        noteLoadedFor.current = picked
         const notes = status?.modelNotes && typeof status.modelNotes === 'object' ? status.modelNotes : {}
         setNoteDraft(picked && typeof notes[picked] === 'string' ? notes[picked] : '')
       }, [picked, status])
