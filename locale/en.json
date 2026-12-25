@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "Local model console",
-    "description": "Start and stop the local Ollama and Strata runtimes from the sidebar footer, and watch port health, VRAM use, resident models, and per-model system prompts."
+    "description": "Manage local Ollama and Strata from the sidebar: a single Ollama-model entry, pre-start model selection and notes, native Ollama model-data inspection and edits, and per-model system prompts.",
+    "detail": "docs/DETAIL.md"
   }
 }

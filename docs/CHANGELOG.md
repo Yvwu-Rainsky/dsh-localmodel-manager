@@ -1,5 +1,14 @@
 # 变更日志
 
+## 1.6.2 — 2026-12-25
+
+### 插件详情页与描述更新
+
+- 更新 `README.md` 顶部说明与功能列表，反映单一 `Ollama-model` 入口、启动前选模、
+  模型备注、原生模型数据页和固定高度面板。
+- 新增 `docs/DETAIL.zh.md` 与 `docs/DETAIL.md`，由 `locale/*.json` 的 `meta.detail`
+  指向；Plugin Manager 的详情页使用新的详情文档，旧的 `README.md` 保留在仓库中。
+
 ## 1.6.0 — 2026-12-25
 
 ### 模型数据页：Ollama 原生调试与修改

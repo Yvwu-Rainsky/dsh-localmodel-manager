@@ -1,21 +1,22 @@
 # dsh-localmodel-manager
 
-给 [DeepSeek Harness](https://github.com/deepseek-ai) 用的 Ollama 控制台。**不使用 Ollama 自带的 agent，只把它的模型接进来。**
+给 [DeepSeek Harness](https://github.com/deepseek-ai) 用的本地模型管理器：在一个侧边栏面板里管理 **Ollama** 与 **Strata** 两个本地运行时，提供单一 `Ollama-model` 模型入口、按模型注入提示词，以及 Ollama 原生模型数据的查看与修改。**不使用 Ollama 自带的 agent，只把它的模型接进来。**
 
-An Ollama console for [DeepSeek Harness](https://github.com/deepseek-ai). **It does not use Ollama's own agent — it only borrows the models.**
+A local model manager for [DeepSeek Harness](https://github.com/deepseek-ai): one sidebar panel for both **Ollama** and **Strata**, a single `Ollama-model` entry, per-model system prompts, and native Ollama model-data inspection/editing. **It does not use Ollama's own agent — it only borrows the models.**
 
 ## 原理一句话 / How it works
 
 ```
 DSH ──► 11435 代理 ──► 11434 Ollama
           │
+          ├─ 把固定别名 Ollama-model 改写成当前选中的真实模型
           ├─ 补一个字段：reasoning_effort:"none"   （不加就返回空）
           └─ 加一段提示词：按模型名匹配 prompts/*.txt
 ```
 
-**Ollama 只负责跑模型，DSH 负责当 agent。** 中间那个代理只做两件事：补字段、加提示词。
+**Ollama 只负责跑模型，DSH 负责当 agent。** 中间那个代理把 DSH 里唯一的 `Ollama-model` 路由到控制台选中的模型，并负责补字段、加提示词。换模型只需在面板里选择，不用改 DSH 的 provider 配置。
 
-**Ollama only runs the model; DSH stays the agent.** The proxy in between does exactly two things: patch one request field, and prepend one prompt.
+**Ollama only runs the model; DSH stays the agent.** The proxy routes DSH's single `Ollama-model` entry to the model selected in the panel, patches one request field, and prepends one prompt.
 
 ### 为什么需要那个字段
 
@@ -30,14 +31,26 @@ Qwen3.5 thinks by default, burns the whole budget on reasoning, and returns an e
 - 侧边栏面板：启动 / 停止 Ollama，看显存和已加载模型
 - 侧边栏左下角的状态点覆盖 **Ollama 和 Strata 两个运行时**，任一在跑就是绿的，
   鼠标悬停会说清是哪一个
+- **单一模型条目**：DSH 配一个 `Ollama-model`，控制台选哪个模型就跑哪个；
+  Ollama 未启动时也能从离线清单先选，点「启动」会加载所选模型
+- 每个模型可写一条备注（只展示，不注入提示词）
+- **模型数据页**：Ollama 原生 `/api/show` 的 Modelfile、参数、模板、能力与
+  `serve` 日志，以及 `create` / `copy` / `delete` / `pull` 的原生操作
 - 每个模型一份 system prompt，改文本文件即生效
 - 面板只负责打开和预览文件，不写文件
+- 面板固定高度，内容超出时按滚轮在内容区滚动
 
 - Sidebar panel: start/stop Ollama, watch VRAM and resident models
 - The sidebar dot covers **both runtimes** — Ollama and Strata — and names which
   one is up on hover
+- **Single model entry**: configure one `Ollama-model` in DSH; the panel decides
+  which real model runs. Pick from the offline manifest list before starting.
+- Per-model notes (display only, never injected)
+- **Model data tab**: Ollama's native `/api/show` (Modelfile, parameters,
+  template, capabilities) and serve log, plus `create` / `copy` / `delete` / `pull`
 - One system prompt per model, edited as a plain text file
 - The panel opens and previews files; it never writes them
+- Fixed-height panel with wheel scrolling inside the tab body
 
 ---
 

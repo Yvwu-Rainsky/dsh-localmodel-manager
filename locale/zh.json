@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "本地模型控制台",
-    "description": "从侧边栏底部启动或停止本机的 Ollama 与 Strata 服务，查看端口状态、显存占用、已加载模型，并为每个模型注入默认提示词。"
+    "description": "在侧边栏管理本机 Ollama 与 Strata：单一 Ollama-model 入口、启动前选模与模型备注、Ollama 原生模型数据查看与修改、按模型注入默认提示词。",
+    "detail": "docs/DETAIL.zh.md"
   }
 }
