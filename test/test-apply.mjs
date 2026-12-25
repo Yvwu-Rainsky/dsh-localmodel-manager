@@ -60,9 +60,9 @@ const getRoute = () => routes.get('/ollama-console/prompts')
 // 调用方通过 call(route, payload, 'POST') 指定。
 const postRoute = () => routes.get('/ollama-console/prompts')
 
-await test('apply 注册了 7 条路由', () => {
-  // status / start / stop / strata / models / prompts / open
-  assert.equal(routes.size, 7, [...routes.keys()].join(', '))
+await test('apply 注册了 9 条路由', () => {
+  // status / start / stop / strata / models / model-info / model-edit / prompts / open
+  assert.equal(routes.size, 9, [...routes.keys()].join(', '))
 })
 
 await test('保留原有 status/start/stop', () => {
@@ -227,6 +227,47 @@ await test('note 超长被截断到 200 字', async () => {
   const long = 'x'.repeat(300)
   const r = await call(postRoute(), { action: 'note', model: 'm', note: long }, 'POST')
   assert.equal(r.json.modelNotes.m.length, 200)
+})
+
+// ─── 原生模型数据路由 ──────────────────────────────────────────────────────
+
+const modelInfoRoute = () => routes.get('/ollama-console/model-info')
+const modelEditRoute = () => routes.get('/ollama-console/model-edit')
+
+await test('model-info 无 name 时返回路径与日志', async () => {
+  const r = await call(modelInfoRoute())
+  assert.equal(r.status, 200)
+  assert.equal(r.json.ok, true)
+  assert.equal(r.json.name, null)
+  assert.equal(typeof r.json.paths, 'object')
+  assert.equal(typeof r.json.log, 'object')
+})
+
+await test('model-info 拒绝非法模型名', async () => {
+  const r = await call(modelInfoRoute(), undefined, 'GET')
+  // 用带 query 的请求验证校验分支
+  const captured = { status: 0, body: '' }
+  const req = { url: '/ollama-console/model-info?name=bad%20name', async *[Symbol.asyncIterator]() {} }
+  await modelInfoRoute()(req, { writeHead(s) { captured.status = s }, end(b) { captured.body = b } })
+  assert.equal(captured.status, 500)
+  assert.match(JSON.parse(captured.body).error, /不允许的字符/)
+})
+
+await test('model-edit 拒绝未知 action', async () => {
+  const r = await call(modelEditRoute(), { action: 'nope' }, 'POST')
+  assert.equal(r.status, 400)
+  assert.match(r.json.error, /未知 action/)
+})
+
+await test('model-edit 拒绝带空格的模型名', async () => {
+  const r = await call(modelEditRoute(), { action: 'copy', source: 'bad name', destination: 'ok' }, 'POST')
+  assert.equal(r.status, 500)
+  assert.match(r.json.error, /不允许的字符/)
+})
+
+await test('model-edit 拒绝 PUT', async () => {
+  const r = await call(modelEditRoute(), undefined, 'PUT')
+  assert.equal(r.status, 405)
 })
 
 // ─── Strata 控制路由 ───────────────────────────────────────────────────────

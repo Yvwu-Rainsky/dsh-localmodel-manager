@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
     const API = '/ollama-console'
 
     // Shown in the panel footer so a stale browser bundle is obvious at a glance.
-    const BUILD = 'v11-note-draft-2026-12-25'
+    const BUILD = 'v12-model-data-2026-12-25'
 
     // The footer button and the overlay panel live in two different slots, so
     // they cannot share React state. This tiny bus is the whole coupling.
@@ -272,6 +272,23 @@ window.__ModuleLoader__.load({
         body: JSON.stringify(file ? { file } : model ? { model } : { target: 'dir' }),
       }, 15000)
       return readJson(response, '打开文件')
+    }
+
+    /** Read one model's native /api/show record plus the serve log tail. */
+    async function fetchModelInfo(name) {
+      const query = name ? `?name=${encodeURIComponent(name)}` : ''
+      const response = await fetchTimed(`${API}/model-info${query}`, { cache: 'no-store' }, 30000)
+      return readJson(response, '读取模型数据')
+    }
+
+    /** copy / create / delete / pull — thin pass-throughs to Ollama's API. */
+    async function postModelEdit(payload) {
+      const response = await fetchTimed(`${API}/model-edit`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      }, 120000)
+      return readJson(response, '模型操作')
     }
 
     /**
@@ -684,6 +701,310 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * Native model data tab: Ollama's own /api/show record plus the debugging
+     * actions (`ollama show` / `copy` / `create` / `delete` / `pull`) and the
+     * newest serve log. Read-only by default; every mutation asks first.
+     */
+    function ModelDataTab({ status, refresh }) {
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState('')
+      const [notice, setNotice] = useState('')
+      const [info, setInfo] = useState(null)
+      const [log, setLog] = useState(null)
+      const [paths, setPaths] = useState(null)
+      const [chosen, setChosen] = useState('')
+      const [modelfile, setModelfile] = useState('')
+      const [editMode, setEditMode] = useState('create')
+      const [target, setTarget] = useState('')
+      const [source, setSource] = useState('')
+      const [systemPrompt, setSystemPrompt] = useState('')
+      const [params, setParams] = useState('')
+      const [pullName, setPullName] = useState('')
+      const mounted = useRef(true)
+
+      useEffect(() => {
+        mounted.current = true
+        return () => { mounted.current = false }
+      }, [])
+
+      const installed = Array.isArray(status?.installed) ? status.installed : []
+      const selected = chosen || status?.activeModel || (installed[0] && installed[0].name) || ''
+
+      const loadInfo = useCallback(async (name) => {
+        if (!name) {
+          setInfo(null)
+          return
+        }
+        setBusy('info')
+        setError('')
+        try {
+          const result = await fetchModelInfo(name)
+          if (!mounted.current) return
+          setInfo(result.info || null)
+          setLog(result.log || null)
+          setPaths(result.paths || null)
+          setModelfile(result.info?.modelfile || '')
+        } catch (e) {
+          if (mounted.current) {
+            setError(e instanceof Error ? e.message : String(e))
+            setInfo(null)
+          }
+        } finally {
+          if (mounted.current) setBusy('')
+        }
+      }, [])
+
+      useEffect(() => {
+        if (selected) loadInfo(selected)
+      }, [selected, loadInfo])
+
+      const run = useCallback(async (label, payload, okText) => {
+        setBusy(label)
+        setError('')
+        setNotice('')
+        try {
+          await postModelEdit(payload)
+          if (!mounted.current) return
+          setNotice(okText)
+          if (typeof refresh === 'function') setTimeout(() => { void refresh() }, 500)
+          if (payload.action !== 'pull' && payload.action !== 'delete') loadInfo(selected)
+        } catch (e) {
+          if (mounted.current) setError(e instanceof Error ? e.message : String(e))
+        } finally {
+          if (mounted.current) setBusy('')
+        }
+      }, [refresh, loadInfo, selected])
+
+      const copyModel = useCallback(async () => {
+        if (!source.trim() || !target.trim()) return
+        await run('copy', { action: 'copy', source: source.trim(), destination: target.trim() },
+          `已复制 ${source.trim()} → ${target.trim()}`)
+      }, [source, target, run])
+
+      const createModel = useCallback(async () => {
+        if (!target.trim() || !source.trim()) return
+        let parsed = null
+        if (params.trim()) {
+          try {
+            parsed = JSON.parse(params)
+          } catch (e) {
+            setError('参数必须是 JSON 对象，例如 {"temperature":0.7,"num_ctx":98304}')
+            return
+          }
+        }
+        await run('create', {
+          action: 'create',
+          model: target.trim(),
+          from: source.trim(),
+          system: systemPrompt,
+          parameters: parsed || undefined,
+        }, `已创建 ${target.trim()}`)
+      }, [target, source, systemPrompt, params, run])
+
+      const deleteModel = useCallback(async () => {
+        if (!selected) return
+        if (typeof window !== 'undefined' && typeof window.confirm === 'function'
+          && !window.confirm(`删除模型 ${selected}？此操作不可撤销。`)) return
+        await run('delete', { action: 'delete', name: selected }, `已删除 ${selected}`)
+      }, [selected, run])
+
+      const pullModel = useCallback(async () => {
+        if (!pullName.trim()) return
+        await run('pull', { action: 'pull', name: pullName.trim() }, `已拉取 ${pullName.trim()}`)
+      }, [pullName, run])
+
+      const capabilities = Array.isArray(info?.capabilities) ? info.capabilities : []
+      const parameterRows = info?.parameters && typeof info.parameters === 'object'
+        ? Object.entries(info.parameters)
+        : []
+
+      return h('div', null,
+        h('div', { style: { ...styles.label, marginBottom: 6 } }, '模型'),
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+          h('select', {
+            style: { ...styles.select, flex: '1 1 auto' },
+            value: selected,
+            disabled: Boolean(busy),
+            onChange: e => { setChosen(e.target.value); setNotice('') },
+          },
+            installed.length === 0
+              ? h('option', { value: '' }, '（没有模型）')
+              : installed.map(model => h('option', { key: model.name, value: model.name }, model.name)),
+          ),
+          h('button', {
+            type: 'button', style: styles.smallBtn,
+            disabled: Boolean(busy) || !selected, onClick: () => loadInfo(selected),
+          }, busy === 'info' ? '读取中…' : '读取 /api/show'),
+        ),
+        h('div', { style: styles.hint }, '数据来自 Ollama 原生 /api/show，等同 `ollama show <模型>`'),
+
+        info
+          ? h('div', { style: { marginTop: 10 } },
+              h('div', { style: styles.row },
+                h('span', { style: styles.label }, '能力'),
+                h('span', { style: styles.mono }, capabilities.length ? capabilities.join(', ') : '—'),
+              ),
+              h('div', { style: styles.row },
+                h('span', { style: styles.label }, '参数'),
+                h('span', { style: styles.mono },
+                  parameterRows.length
+                    ? parameterRows.map(([k, v]) => `${k}=${v}`).join(' · ')
+                    : '—'),
+              ),
+              h('div', { style: styles.row },
+                h('span', { style: styles.label }, '家族'),
+                h('span', { style: styles.mono },
+                  [info.details?.family, info.details?.parameter_size, info.details?.quantization_level]
+                    .filter(Boolean).join(' · ') || '—'),
+              ),
+              h('div', { style: styles.field, marginTop: 8 },
+                h('span', { style: styles.fieldLabel }, 'Modelfile（只读，原生数据）'),
+                h('textarea', {
+                  style: { ...styles.textarea, minHeight: 110, fontSize: 11 },
+                  value: modelfile,
+                  readOnly: true,
+                }),
+              ),
+              info.system
+                ? h('div', { style: styles.field },
+                    h('span', { style: styles.fieldLabel }, 'System（模型自带）'),
+                    h('textarea', {
+                      style: { ...styles.textarea, minHeight: 60, fontSize: 11 },
+                      value: info.system,
+                      readOnly: true,
+                    }),
+                  )
+                : null,
+              info.template
+                ? h('div', { style: styles.field },
+                    h('span', { style: styles.fieldLabel }, 'Template'),
+                    h('textarea', {
+                      style: { ...styles.textarea, minHeight: 50, fontSize: 11 },
+                      value: info.template,
+                      readOnly: true,
+                    }),
+                  )
+                : null,
+            )
+          : h('div', { style: { ...styles.hint, marginTop: 10 } },
+              selected ? '点「读取 /api/show」查看该模型的原生数据。' : '先选一个模型。'),
+
+        // ── 调试动作 ────────────────────────────────────────────────────────
+        h('div', { style: styles.section },
+          h('div', { style: { ...styles.label, marginBottom: 6 } }, '原生调试 / 修改模型数据'),
+          h('div', { style: { display: 'flex', gap: 6, marginBottom: 8 } },
+            [
+              ['create', '新建（create）'],
+              ['copy', '复制（copy）'],
+              ['delete', '删除（delete）'],
+              ['pull', '拉取（pull）'],
+            ].map(([key, label]) => h('button', {
+              key,
+              type: 'button',
+              style: {
+                ...styles.smallBtn,
+                ...(editMode === key
+                  ? { background: 'rgba(36,123,191,0.28)', borderColor: 'rgba(36,123,191,0.9)', fontWeight: 600 }
+                  : {}),
+              },
+              onClick: () => { setEditMode(key); setNotice(''); setError('') },
+            }, label)),
+          ),
+
+          editMode === 'create'
+            ? h('div', null,
+                h('div', { style: styles.field },
+                  h('span', { style: styles.fieldLabel }, '新模型名'),
+                  h('input', { style: styles.input, value: target, onChange: e => setTarget(e.target.value), placeholder: '例如 qwen35-4b-mytuned' }),
+                ),
+                h('div', { style: styles.field },
+                  h('span', { style: styles.fieldLabel }, '源模型（FROM）'),
+                  h('input', { style: styles.input, value: source, onChange: e => setSource(e.target.value), placeholder: selected || 'qwen3.5:4b-q4_K_M_96k' }),
+                ),
+                h('div', { style: styles.field },
+                  h('span', { style: styles.fieldLabel }, 'System（可选）'),
+                  h('textarea', { style: { ...styles.textarea, minHeight: 70 }, value: systemPrompt, onChange: e => setSystemPrompt(e.target.value) }),
+                ),
+                h('div', { style: styles.field },
+                  h('span', { style: styles.fieldLabel }, '参数 JSON（可选）'),
+                  h('input', { style: styles.input, value: params, onChange: e => setParams(e.target.value), placeholder: '{"temperature":0.7,"num_ctx":98304}' }),
+                ),
+                h('button', {
+                  type: 'button', style: styles.btn(true),
+                  disabled: Boolean(busy) || !target.trim() || !source.trim(),
+                  onClick: createModel,
+                }, busy === 'create' ? '创建中…' : '创建模型'),
+              )
+            : null,
+
+          editMode === 'copy'
+            ? h('div', null,
+                h('div', { style: styles.field },
+                  h('span', { style: styles.fieldLabel }, '源模型'),
+                  h('input', { style: styles.input, value: source, onChange: e => setSource(e.target.value), placeholder: selected || '源模型名' }),
+                ),
+                h('div', { style: styles.field },
+                  h('span', { style: styles.fieldLabel }, '新模型名'),
+                  h('input', { style: styles.input, value: target, onChange: e => setTarget(e.target.value), placeholder: '例如 my-copy' }),
+                ),
+                h('button', {
+                  type: 'button', style: styles.btn(true),
+                  disabled: Boolean(busy) || !source.trim() || !target.trim(),
+                  onClick: copyModel,
+                }, busy === 'copy' ? '复制中…' : '复制模型'),
+              )
+            : null,
+
+          editMode === 'delete'
+            ? h('div', null,
+                h('div', { style: styles.hint, marginBottom: 8 },
+                  `将删除：${selected || '（未选）'}。删除不可撤销。`),
+                h('button', {
+                  type: 'button', style: styles.btn(false),
+                  disabled: Boolean(busy) || !selected,
+                  onClick: deleteModel,
+                }, busy === 'delete' ? '删除中…' : '删除所选模型'),
+              )
+            : null,
+
+          editMode === 'pull'
+            ? h('div', null,
+                h('div', { style: styles.field },
+                  h('span', { style: styles.fieldLabel }, '模型名（registry/name:tag）'),
+                  h('input', { style: styles.input, value: pullName, onChange: e => setPullName(e.target.value), placeholder: '例如 qwen3.5:4b' }),
+                ),
+                h('button', {
+                  type: 'button', style: styles.btn(true),
+                  disabled: Boolean(busy) || !pullName.trim(),
+                  onClick: pullModel,
+                }, busy === 'pull' ? '拉取中…' : '拉取模型'),
+              )
+            : null,
+        ),
+
+        // ── 日志与路径 ──────────────────────────────────────────────────────
+        h('div', { style: styles.section },
+          h('div', { style: { ...styles.label, marginBottom: 6 } }, '调试信息'),
+          paths
+            ? h('div', { style: styles.hint },
+                `Ollama: ${paths.home} · 模型: ${paths.models} · 日志: ${paths.logs}`)
+            : null,
+          log && log.tail
+            ? h('textarea', {
+                style: { ...styles.textarea, minHeight: 100, fontSize: 11, marginTop: 6 },
+                value: log.tail,
+                readOnly: true,
+              })
+            : h('div', { style: styles.hint }, log?.error || '没有可显示的日志'),
+        ),
+
+        error ? h('div', { style: styles.errorText }, error) : null,
+        notice ? h('div', { style: { ...styles.saved, marginTop: 8 } }, notice) : null,
+        h('div', { style: { ...styles.hint, marginTop: 10 } }, BUILD),
+      )
+    }
+
     /** Overlay panel: health, VRAM, resident models, prompt injection, controls. */
     function Panel() {
       const [open, setOpen] = useState(false)
@@ -922,6 +1243,10 @@ window.__ModuleLoader__.load({
               onClick: () => { setTab('strata'); setNotice('') },
             }, 'Strata'),
             h('button', {
+              type: 'button', style: styles.tab(tab === 'modeldata'),
+              onClick: () => { setTab('modeldata'); setNotice('') },
+            }, '模型数据'),
+            h('button', {
               type: 'button', style: styles.tab(tab === 'prompts'),
               onClick: () => { setTab('prompts'); setNotice('') },
             }, '默认提示词'),
@@ -931,6 +1256,8 @@ window.__ModuleLoader__.load({
             ? h(PromptsTab, { onNotice: setNotice })
             : tab === 'strata'
             ? h(StrataTab, { status, refresh })
+            : tab === 'modeldata'
+            ? h(ModelDataTab, { status, refresh })
             : h('div', null,
 
           h('div', { style: styles.row },

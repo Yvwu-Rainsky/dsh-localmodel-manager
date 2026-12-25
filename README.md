@@ -344,6 +344,22 @@ See [docs/TROUBLESHOOT.md](docs/TROUBLESHOOT.md) for the environment-difference 
 | `POST /ollama-console/start` / `stop` | 启动 / 停止 Ollama |
 | `GET /ollama-console/strata` | Strata 运行时状态（profile、state、端口、是否就绪） |
 | `POST /ollama-console/strata` | `action` = `start` / `stop` / `restart` / `probe` |
+| `GET /ollama-console/model-info?name=` | 模型原生数据（`/api/show` 的 Modelfile、参数、模板、能力）+ 最新 serve 日志 |
+| `POST /ollama-console/model-edit` | `action` = `copy` / `create` / `delete` / `pull`，透传 Ollama 原生接口 |
+
+---
+
+## 原生调试 / 模型数据
+
+「模型数据」页把 Ollama 自己的调试面搬进 DSH：
+
+- **读取**：`POST /api/show`，等同 `ollama show <模型>`，看 Modelfile、参数、模板、
+  System 与 capabilities；
+- **修改**：`/api/create`（`from` + `system` + `parameters`）、`/api/copy`、
+  `/api/delete`、`/api/pull`，都是 Ollama 原生接口的薄透传；
+- **调试信息**：`D:\Ollama\logs\serve-*.log` 最新一份的末尾若干行，以及模型/日志路径。
+
+所有写操作都要在面板里先选模型/填名称，删除会二次确认。
 
 ---
 

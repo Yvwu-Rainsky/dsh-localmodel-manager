@@ -297,5 +297,17 @@ test('备注输入不被轮询覆盖（noteLoadedFor 守卫）', () => {
   assert.match(source, /setNoteDraft\(/)
 })
 
+test('有「模型数据」标签与 ModelDataTab', () => {
+  assert.match(source, /function ModelDataTab/)
+  assert.match(source, /'模型数据'/)
+  assert.match(source, /tab === 'modeldata'/)
+})
+
+test('模型数据页调用原生 model-info / model-edit 路由', () => {
+  assert.match(source, /\/model-info/)
+  assert.match(source, /\/model-edit/)
+  assert.match(source, /读取 \/api\/show/)
+})
+
 console.log(`\n  ${pass} passed, ${fail} failed`)
 process.exit(fail === 0 ? 0 : 1)

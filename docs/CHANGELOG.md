@@ -1,5 +1,17 @@
 # 变更日志
 
+## 1.6.0 — 2026-12-25
+
+### 模型数据页：Ollama 原生调试与修改
+
+新增「模型数据」标签，把 Ollama 自己的调试面搬进 DSH：
+
+- `GET /ollama-console/model-info?name=`：`POST /api/show` 的 Modelfile、参数、
+  Template、System、capabilities、details，外加最新 `serve-*.log` 末尾和路径。
+- `POST /ollama-console/model-edit`：`copy` / `create` / `delete` / `pull`，
+  透传 Ollama 原生接口；模型名先过白名单校验，删除时若正是 active-model 会一并清除。
+- 面板里读操作只读展示，写操作需先选模型或填名称，删除带二次确认。
+
 ## 1.5.0 — 2026-12-25
 
 ### 一个模型条目 `Ollama-model`，换模型不再改 DSH 配置

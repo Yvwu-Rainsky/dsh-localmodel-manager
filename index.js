@@ -284,6 +284,133 @@ function readDiskModels() {
   return [...found.values()].sort((a, b) => a.name.localeCompare(b.name))
 }
 
+/** Parse Ollama's `parameters` text block (`temperature 0.7`) into an object. */
+function parseParameters(text) {
+  const out = {}
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const match = /^(\S+)\s+(.+)$/.exec(trimmed)
+    if (!match) continue
+    const key = match[1]
+    const valueText = match[2].trim()
+    let value = valueText
+    if (/^-?\d+(\.\d+)?$/.test(valueText)) value = Number(valueText)
+    else if (/^(true|false)$/i.test(valueText)) value = /^true$/i.test(valueText)
+    out[key] = value
+  }
+  return out
+}
+
+/**
+ * Ask Ollama's native /api/show for one model's full record.
+ *
+ * This is the same data `ollama show` prints: the generated Modelfile, the
+ * parameter table, template, system prompt and capabilities. Exposing it is the
+ * "native debugging" surface — no invented metadata, just what Ollama reports.
+ */
+async function readShow(name) {
+  const response = await fetch(`http://127.0.0.1:${OLLAMA_PORT}/api/show`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name }),
+    signal: AbortSignal.timeout(20_000),
+  })
+  const text = await response.text()
+  if (!response.ok) {
+    let detail = text.trim()
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed.error === 'string') detail = parsed.error
+    } catch {
+      /* keep raw text */
+    }
+    throw new Error(`读取模型信息失败 (HTTP ${response.status}): ${detail.slice(0, 300)}`)
+  }
+  const body = JSON.parse(text)
+  return {
+    name,
+    modelfile: typeof body.modelfile === 'string' ? body.modelfile : '',
+    parameters: parseParameters(body.parameters),
+    parametersRaw: typeof body.parameters === 'string' ? body.parameters : '',
+    template: typeof body.template === 'string' ? body.template : '',
+    system: typeof body.system === 'string' ? body.system : '',
+    capabilities: Array.isArray(body.capabilities) ? body.capabilities : [],
+    details: body.details && typeof body.details === 'object' ? body.details : {},
+    thinking: body.thinking ?? null,
+    modifiedAt: body.modified_at ?? '',
+  }
+}
+
+/** Validate a model name before it is sent to a mutating Ollama endpoint. */
+function requireModelName(name, label = '模型名') {
+  const value = String(name || '').trim()
+  if (!value) throw new Error(`${label}不能为空`)
+  if (value.length > 200) throw new Error(`${label}过长`)
+  if (/[\s\x00-\x1f"'`$\\]/.test(value)) {
+    throw new Error(`${label}「${value}」含有不允许的字符`)
+  }
+  return value
+}
+
+/** Read the tail of the newest Ollama serve log, for the debug view. */
+function readLatestServeLog(maxLines = 80) {
+  const dir = path.join(OLLAMA_HOME, 'logs')
+  let entries
+  try {
+    entries = fs.readdirSync(dir)
+  } catch {
+    return { dir, file: null, tail: '', error: '日志目录不存在' }
+  }
+  const candidates = entries
+    .filter(name => /^serve-.*\.log$/i.test(name))
+    .map(name => {
+      const full = path.join(dir, name)
+      let mtime = 0
+      try { mtime = fs.statSync(full).mtimeMs } catch { /* skip */ }
+      return { name, full, mtime }
+    })
+    .sort((a, b) => b.mtime - a.mtime)
+  const newest = candidates[0]
+  if (!newest) return { dir, file: null, tail: '' }
+  try {
+    const text = fs.readFileSync(newest.full, 'utf8')
+    return {
+      dir,
+      file: newest.name,
+      size: text.length,
+      tail: text.split(/\r?\n/).slice(-maxLines).join('\n'),
+    }
+  } catch (error) {
+    return { dir, file: newest.name, tail: '', error: error.message }
+  }
+}
+
+/**
+ * Forward one mutating request to Ollama. Errors are surfaced verbatim because
+ * "model 'x' not found" is the most useful thing the user can read.
+ */
+async function postOllama(pathname, payload, timeoutMs = 120_000) {
+  const response = await fetch(`http://127.0.0.1:${OLLAMA_PORT}${pathname}`, {
+    method: pathname === '/api/delete' ? 'DELETE' : 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  const text = await response.text()
+  if (!response.ok) {
+    let detail = text.trim()
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed.error === 'string') detail = parsed.error
+    } catch {
+      /* keep raw text */
+    }
+    throw new Error(`Ollama ${pathname} 失败 (HTTP ${response.status}): ${detail.slice(0, 300)}`)
+  }
+  return text ? (() => { try { return JSON.parse(text) } catch { return {} } })() : {}
+}
+
 /**
  * Ask Ollama to load a model and hold it for `keepAlive`.
  *
@@ -1158,6 +1285,102 @@ export function apply(ctx) {
       },
     })
 
+    // ─── Native Ollama model data ────────────────────────────────────────────
+    //
+    // Everything here is a thin pass-through to Ollama's own API (/api/show,
+    // /api/create, /api/copy, /api/delete) plus the local serve log. The point
+    // is to expose the native debugging surface inside DSH instead of asking
+    // the user to run `ollama show` / edit Modelfiles by hand.
+    const disposeModelInfo = ctx.webServer.register({
+      kind: 'exact',
+      path: '/ollama-console/model-info',
+      handler: async (request, response) => {
+        if (!requireMethod(request, response, 'GET')) return
+        const url = new URL(request.url || '/', 'http://127.0.0.1')
+        const name = url.searchParams.get('name') || ''
+        try {
+          const info = name ? await readShow(requireModelName(name)) : null
+          sendJson(response, 200, {
+            ok: true,
+            name: name || null,
+            info,
+            log: readLatestServeLog(),
+            paths: {
+              home: OLLAMA_HOME,
+              models: path.join(OLLAMA_HOME, 'models'),
+              logs: path.join(OLLAMA_HOME, 'logs'),
+              prompts: PROMPTS_DIR,
+            },
+            activeModel: readActiveModel() || null,
+          })
+        } catch (error) {
+          sendJson(response, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    })
+
+    const disposeModelEdit = ctx.webServer.register({
+      kind: 'exact',
+      path: '/ollama-console/model-edit',
+      handler: async (request, response) => {
+        if (!requireMethod(request, response, 'POST')) return
+        const body = await readJsonBody(request)
+        const action = typeof body?.action === 'string' ? body.action : ''
+        try {
+          if (action === 'copy') {
+            const source = requireModelName(body.source, '源模型')
+            const destination = requireModelName(body.destination, '目标模型')
+            await postOllama('/api/copy', { source, destination }, 60_000)
+            log(`model copy ${source} -> ${destination}`)
+            sendJson(response, 200, { ok: true, action, source, destination })
+            return
+          }
+          if (action === 'delete') {
+            const name = requireModelName(body.name)
+            await postOllama('/api/delete', { name }, 60_000)
+            log(`model delete ${name}`)
+            // 删掉的正好是路由目标时清掉 active-model，免得请求打到不存在的模型。
+            if (normaliseTag(readActiveModel()) === normaliseTag(name)) clearActiveModel()
+            sendJson(response, 200, { ok: true, action, name })
+            return
+          }
+          if (action === 'create') {
+            const model = requireModelName(body.model, '新模型名')
+            const from = requireModelName(body.from, '源模型')
+            const payload = { model, from, stream: false }
+            if (typeof body.system === 'string' && body.system.trim()) payload.system = body.system
+            if (typeof body.template === 'string' && body.template.trim()) payload.template = body.template
+            const params = body.parameters
+            if (params && typeof params === 'object' && !Array.isArray(params)) {
+              const clean = {}
+              for (const [key, value] of Object.entries(params)) {
+                if (!/^[a-z_][a-z0-9_]*$/i.test(key)) continue
+                if (typeof value === 'number' && Number.isFinite(value)) clean[key] = value
+              }
+              if (Object.keys(clean).length) payload.parameters = clean
+            }
+            await postOllama('/api/create', payload, 120_000)
+            log(`model create ${model} from ${from}`)
+            sendJson(response, 200, { ok: true, action, model })
+            return
+          }
+          if (action === 'pull') {
+            const name = requireModelName(body.name)
+            await postOllama('/api/pull', { name, stream: false }, 600_000)
+            log(`model pull ${name}`)
+            sendJson(response, 200, { ok: true, action, name })
+            return
+          }
+          sendJson(response, 400, { ok: false, error: `未知 action: ${action || '(空)'}` })
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          log(`model-edit ${action} -> failed: ${message}`)
+          const status = /not found|不存在|没有找到/i.test(message) ? 404 : 500
+          sendJson(response, status, { ok: false, error: message })
+        }
+      },
+    })
+
     // One route serves both verbs: the webServer registry keys uniqueness on
     // (kind, path) and ignores `method`, so registering GET and POST separately
     // throws "duplicate exact route". Dispatch inside the handler instead.
@@ -1294,6 +1517,8 @@ export function apply(ctx) {
       disposeStop()
       disposeStrata()
       disposeModels()
+      disposeModelInfo()
+      disposeModelEdit()
       disposePrompts()
       disposeOpenPrompts()
     }
