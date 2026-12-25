@@ -60,14 +60,19 @@ const getRoute = () => routes.get('/ollama-console/prompts')
 // 调用方通过 call(route, payload, 'POST') 指定。
 const postRoute = () => routes.get('/ollama-console/prompts')
 
-await test('apply 注册了 6 条路由', () => {
-  assert.equal(routes.size, 6, [...routes.keys()].join(', '))
+await test('apply 注册了 7 条路由', () => {
+  // status / start / stop / strata / models / prompts / open
+  assert.equal(routes.size, 7, [...routes.keys()].join(', '))
 })
 
 await test('保留原有 status/start/stop', () => {
   assert.ok(routes.has('/ollama-console/status'))
   assert.ok(routes.has('/ollama-console/start'))
   assert.ok(routes.has('/ollama-console/stop'))
+})
+
+await test('注册了 strata 控制路由', () => {
+  assert.ok(routes.has('/ollama-console/strata'))
 })
 
 await test('注册了 open 路由', () => {
@@ -192,6 +197,37 @@ await test('保存后立即可读（无缓存滞后）', async () => {
   await call(postRoute(), { action: 'save', model: 'fresh', prompt: '刚写的' }, 'POST')
   const r = await call(getRoute())
   assert.equal(r.json.rules.find(x => x.model === 'fresh').prompt, '刚写的')
+})
+
+// ─── Strata 控制路由 ───────────────────────────────────────────────────────
+//
+// These run against the real `strata` CLI, so they only assert the contract the
+// panel depends on, and they never start or stop anything: a test must not
+// commandeer the machine's GPU.
+
+const strataRoute = () => routes.get('/ollama-console/strata')
+
+await test('strata 路由拒绝未知 action', async () => {
+  const r = await call(strataRoute(), { action: 'nope' }, 'POST')
+  assert.equal(r.status, 400)
+  assert.match(r.json.error, /未知 action/)
+})
+
+await test('strata 路由拒绝 PUT', async () => {
+  const r = await call(strataRoute(), undefined, 'PUT')
+  assert.equal(r.status, 405)
+})
+
+await test('strata GET 返回 profile 与端口', async () => {
+  const r = await call(strataRoute())
+  assert.equal(r.status, 200)
+  assert.equal(typeof r.json.profile, 'string')
+  assert.ok(r.json.profile.length > 0)
+  assert.equal(typeof r.json.port, 'number')
+  // `state` always resolves to a word, even when the CLI cannot answer, so the
+  // panel never has to guard against undefined.
+  assert.equal(typeof r.json.state, 'string')
+  assert.equal(typeof r.json.up, 'boolean')
 })
 
 fs.rmSync(tmp, { recursive: true, force: true })

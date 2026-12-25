@@ -108,6 +108,100 @@ test('FooterButton 能渲染', () => {
 
 // ─── 渲染 Panel ────────────────────────────────────────────────────────────
 
+// ─── 页脚状态点：Strata 也要点亮 ────────────────────────────────────────────
+//
+// 这台机器上 Strata 与 Ollama 共用一块显卡、不同时运行，而平时跑的是 Strata。
+// 状态点只看 Ollama 的话，Strata 明明在答请求却一直显示红的。
+
+const GREEN = '#3ecf8e'
+const RED = '#e5534b'
+
+/** 深度遍历 h() 产出的树。 */
+function walk(node, out = []) {
+  if (!node || typeof node !== 'object') return out
+  out.push(node)
+  for (const child of node.children || []) walk(child, out)
+  return out
+}
+
+/** 找到按钮文本等于 label 的所有按钮。 */
+function buttons(tree, label) {
+  return walk(tree).filter(n => n.type === 'button' &&
+    (n.children || []).some(c => c === label))
+}
+
+const Footer = registered.find(r => r.meta.name === 'sidebar.footer.action').Component
+const Panel = registered.find(r => r.meta.name === 'shell.overlay').Component
+
+/**
+ * 打开面板并塞入一份 /status 结果。
+ *
+ * Panel 的 hook 顺序是 open(0) / tab(1) / status(2)，所以前三个必须按序铺好，
+ * 否则 status 会落进 tab 里，面板静静地渲染成默认页。
+ */
+function openPanel(status) {
+  hookIndex = 0
+  hookStore = [true, 'status', status]
+  effects = []
+  return Panel({})
+}
+
+/** 用给定的 runtimeSummary 结果渲染页脚，返回状态点的颜色。 */
+function footerDot(summary) {
+  hookIndex = 0; hookStore = [summary]; effects = []
+  const tree = Footer({ wide: true })
+  return tree.children[0].props.style.background
+}
+
+test('页脚点：只有 Strata 在跑时是绿的', () => {
+  assert.equal(footerDot({ ollama: false, strata: true, any: true }), GREEN)
+})
+
+test('页脚点：只有 Ollama 在跑时是绿的', () => {
+  assert.equal(footerDot({ ollama: true, strata: false, any: true }), GREEN)
+})
+
+test('页脚点：都停了是红的', () => {
+  assert.equal(footerDot({ ollama: false, strata: false, any: false }), RED)
+})
+
+test('页脚 title 点名是哪个运行时在跑', () => {
+  hookIndex = 0; hookStore = [{ ollama: false, strata: true, any: true }]; effects = []
+  const tree = Footer({})
+  assert.match(tree.props.title, /Strata/)
+  assert.doesNotMatch(tree.props.title, /全部已停止/)
+})
+
+test('Ollama 停止键不因 Strata 在跑而可用', () => {
+  // The stop button kills ollama.exe and the adapter. Strata has its own tab and
+  // its own stop button, so a green dot must not hand this one a live target.
+  const tree = openPanel({
+    ollama: { up: false }, adapter: { up: false },
+    strata: { up: true, state: 'ready', port: 8080 },
+    models: [], installed: [],
+  })
+  const stop = buttons(tree, '停止')
+  assert.equal(stop.length, 1, '默认标签页只应有 Ollama 的停止键')
+  assert.equal(stop[0].props.disabled, true, 'Ollama 没跑时停止键必须禁用')
+})
+
+test('Ollama 标签页也显示 Strata 状态行', () => {
+  // Otherwise a green footer dot sits above a panel that says nothing is running.
+  const tree = openPanel({
+    ollama: { up: false }, adapter: { up: false },
+    strata: { up: true, state: 'ready', port: 8080 },
+    models: [], installed: [],
+  })
+  const json = JSON.stringify(tree, (k, v) => (typeof v === 'function' ? '[fn]' : v))
+  assert.match(json, /Strata 服务/)
+  assert.match(json, /运行中/)
+})
+
+test('页脚状态点读 strata（回归保护）', () => {
+  assert.match(source, /function runtimeSummary/)
+  assert.match(source, /function strataRunning/)
+})
+
 test('Panel 关闭时返回 null', () => {
   hookIndex = 0; hookStore = []; effects = []
   const Panel = registered.find(r => r.meta.name === 'shell.overlay').Component
@@ -115,7 +209,7 @@ test('Panel 关闭时返回 null', () => {
   assert.equal(tree, null, '未打开时应返回 null')
 })
 
-test('Panel 打开后渲染出标题与两个标签', () => {
+test('Panel 打开后渲染出标题与三个标签', () => {
   hookIndex = 0
   // hook 0 is `open` — seed it true so the early `if (!open) return null` passes.
   hookStore = [true]
@@ -124,8 +218,9 @@ test('Panel 打开后渲染出标题与两个标签', () => {
   const tree = Panel({})
   assert.ok(tree, '打开后应有树')
   const json = JSON.stringify(tree, (k, v) => (typeof v === 'function' ? '[fn]' : v))
-  assert.match(json, /Ollama 本地模型控制台/)
-  assert.match(json, /状态/)
+  assert.match(json, /本地模型控制台/)
+  assert.match(json, /Ollama/)
+  assert.match(json, /Strata/)
   assert.match(json, /默认提示词/)
 })
 
