@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
     const API = '/ollama-console'
 
     // Shown in the panel footer so a stale browser bundle is obvious at a glance.
-    const BUILD = 'v13-fixed-height-2026-12-25'
+    const BUILD = 'v14-strata-webui-2026-12-25'
 
     // The footer button and the overlay panel live in two different slots, so
     // they cannot share React state. This tiny bus is the whole coupling.
@@ -631,6 +631,24 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      const openWebUi = useCallback(async () => {
+        setBusy('open-ui')
+        setLog('正在打开 Strata 原生网页…')
+        try {
+          const result = await postStrata('open-ui', {}, 30000)
+          if (!mounted.current) return
+          if (result.ok === false) {
+            setLog(`打开失败：${result.error || '未知原因'}`)
+          } else {
+            setLog(`已打开原生网页：${result.url || strata?.webUrl || 'http://127.0.0.1:8080'}`)
+          }
+        } catch (error) {
+          if (mounted.current) setLog(`打开失败：${error && error.message ? error.message : error}`)
+        } finally {
+          if (mounted.current) setBusy('')
+        }
+      }, [strata])
+
       if (!strata) {
         return h('div', { style: { opacity: 0.6, fontSize: 12, padding: '10px 0' } }, '加载中…')
       }
@@ -662,6 +680,12 @@ window.__ModuleLoader__.load({
               h('span', { style: styles.mono }, `${strata.apiUrl}/v1`),
             )
           : null,
+        strata.webUrl
+          ? h('div', { style: styles.row },
+              h('span', { style: styles.label }, '原生网页'),
+              h('span', { style: styles.mono }, strata.webUrl),
+            )
+          : null,
         h('div', { style: styles.row },
           h('span', { style: styles.label }, 'Profile'),
           h('span', { style: styles.mono }, strata.profile),
@@ -675,7 +699,7 @@ window.__ModuleLoader__.load({
           : null,
 
         h('div', { style: { ...styles.hint, marginTop: 10, lineHeight: 1.7 } },
-          'Strata 由 `strata runtime` 作为后台服务管理，控制台只负责启停；模型与上下文写在 profile 里。'),
+          'Strata 由 `strata runtime` 作为后台服务管理，控制台负责启停；模型与上下文写在 profile 里，更细的模型、参数、基准与校准调控在 Strata 原生网页里。'),
 
         log ? h('div', { style: styles.log }, log) : null,
 
@@ -709,6 +733,11 @@ window.__ModuleLoader__.load({
             type: 'button', style: styles.btn(false),
             disabled: Boolean(busy) || !up, onClick: runProbe,
           }, busy === 'probe' ? '请求中…' : '测试请求'),
+          h('button', {
+            type: 'button', style: styles.btn(false),
+            disabled: Boolean(busy) || !up, onClick: openWebUi,
+            title: '在浏览器打开 Strata 自带网页，模型/参数/基准/校准都在那里',
+          }, busy === 'open-ui' ? '打开中…' : '打开原生网页'),
         ),
       )
     }

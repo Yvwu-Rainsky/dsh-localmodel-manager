@@ -619,6 +619,7 @@ async function readStrata() {
     return {
       profile: STRATA_PROFILE,
       port: STRATA_SERVE_PORT,
+      webUrl: `http://127.0.0.1:${STRATA_SERVE_PORT}`,
       cmd: STRATA_CMD,
       available: fs.existsSync(STRATA_CMD),
       state: 'unknown',
@@ -631,6 +632,8 @@ async function readStrata() {
   return {
     profile: STRATA_PROFILE,
     port: STRATA_SERVE_PORT,
+    // Strata 自己的网页/监控面就在 serve 端口上（与 /v1 同源）。
+    webUrl: data.api_url || `http://127.0.0.1:${STRATA_SERVE_PORT}`,
     cmd: STRATA_CMD,
     available: true,
     state,
@@ -643,6 +646,20 @@ async function readStrata() {
     // Only the CLI knows this: the HTTP port answers before generation is ready.
     generationReady: data.generation_ready === true,
   }
+}
+
+/**
+ * Does the Strata CLI's own state say the runtime is up?
+ *
+ * Mirrors the client's `strataRunning()` so the host can answer "can the web
+ * page be opened?" without trusting the socket probe alone. `starting` counts:
+ * the port opens before the model can generate.
+ */
+const STRATA_UP_STATES = new Set(['ready', 'running', 'starting'])
+function strataRunningState(strata) {
+  if (!strata) return false
+  if (strata.up) return true
+  return STRATA_UP_STATES.has(strata.state)
 }
 
 /** Ask Strata for a model reply, so "running" can be told apart from "answering". */
@@ -1002,6 +1019,31 @@ function openInEditor(target) {
   })
 }
 
+/** Open an http(s) URL in the OS default browser (Strata's native web page). */
+function openUrl(url) {
+  return new Promise(resolve => {
+    const target = String(url || '')
+    if (!/^https?:\/\//i.test(target)) {
+      resolve({ ok: false, output: `不支持的 URL: ${target}` })
+      return
+    }
+    let child
+    try {
+      // `cmd /c start` honours the URL association; explorer.exe treats it as
+      // a file path and opens a folder instead.
+      child = spawn('cmd.exe', ['/c', 'start', '', target], {
+        detached: true, stdio: 'ignore', windowsHide: true,
+      })
+    } catch (error) {
+      resolve({ ok: false, output: error.message })
+      return
+    }
+    child.on('error', error => resolve({ ok: false, output: error.message }))
+    child.unref()
+    setTimeout(() => resolve({ ok: true, output: `opened ${target}` }), 300)
+  })
+}
+
 /** Health of the adapter process, read from its listening socket. */
 function sendJson(response, status, payload) {
   const body = JSON.stringify(payload)
@@ -1235,6 +1277,22 @@ export function apply(ctx) {
               reasoning: reply.reasoning,
               timings: reply.timings,
             })
+            return
+          }
+
+          if (action === 'open-ui') {
+            // Strata serves its own web page on the serve port. Opening it in
+            // the OS browser keeps the rich native controls (profile, bench,
+            // calibration) out of this panel's scope while still one click away.
+            const strata = await readStrata()
+            const url = strata.webUrl || `http://127.0.0.1:${STRATA_SERVE_PORT}`
+            if (!strata.up && !strataRunningState(strata)) {
+              sendJson(response, 409, { ok: false, error: 'Strata 未运行，先启动再打开网页' })
+              return
+            }
+            const opened = await openUrl(url)
+            log(`strata open-ui -> ${url}: ${opened.output}`)
+            sendJson(response, opened.ok ? 200 : 500, { ok: opened.ok, action: 'open-ui', url, output: opened.output })
             return
           }
 

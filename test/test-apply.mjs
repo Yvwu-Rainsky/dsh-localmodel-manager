@@ -301,6 +301,13 @@ await test('strata GET 返回 profile 与端口', async () => {
   assert.equal(typeof r.json.up, 'boolean')
 })
 
+await test('strata open-ui 在未运行时返回 409', async () => {
+  const r = await call(strataRoute(), { action: 'open-ui' }, 'POST')
+  // 测试环境不会启动 38 GB 的 Strata，所以应当明确拒绝而不是打开浏览器。
+  assert.equal(r.status, 409)
+  assert.match(r.json.error, /未运行/)
+})
+
 fs.rmSync(tmp, { recursive: true, force: true })
 
 console.log(`\n  ${pass} passed, ${fail} failed`)

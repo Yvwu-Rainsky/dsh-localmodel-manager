@@ -356,7 +356,7 @@ See [docs/TROUBLESHOOT.md](docs/TROUBLESHOOT.md) for the environment-difference 
 | `GET /ollama-console/status` | 服务状态、显存、已加载模型 |
 | `POST /ollama-console/start` / `stop` | 启动 / 停止 Ollama |
 | `GET /ollama-console/strata` | Strata 运行时状态（profile、state、端口、是否就绪） |
-| `POST /ollama-console/strata` | `action` = `start` / `stop` / `restart` / `probe` |
+| `POST /ollama-console/strata` | `action` = `start` / `stop` / `restart` / `probe` / `open-ui` |
 | `GET /ollama-console/model-info?name=` | 模型原生数据（`/api/show` 的 Modelfile、参数、模板、能力）+ 最新 serve 日志 |
 | `POST /ollama-console/model-edit` | `action` = `copy` / `create` / `delete` / `pull`，透传 Ollama 原生接口 |
 
@@ -395,6 +395,12 @@ strata runtime restart --profile qwen4-local --wait 180 --output json
 
 `runtime` 是**后台服务**形式：进程在控制台关掉后继续跑，由 `runtime stop` 收走。
 普通的 `strata serve` 会跟着终端一起死，不适合按钮驱动。
+
+### 原生网页调控
+
+Strata 自带网页与 `/api/native/*` 调控面（模型、参数、基准、校准）就在 serve 端口上。
+面板 Strata 页的「打开原生网页」按钮会调用 `POST /ollama-console/strata` 的
+`open-ui`，用系统浏览器打开该地址；Strata 未运行时返回 409，不会空开一个页面。
 
 ### 前置条件
 

@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-localmodel-manager",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "private": true,
   "type": "module",
   "description": "Local model manager for DeepSeek Harness: drive Ollama and Strata, route one Ollama-model entry to the selected model, inspect and edit native model data, and inject per-model system prompts",

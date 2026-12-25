@@ -309,5 +309,12 @@ test('模型数据页调用原生 model-info / model-edit 路由', () => {
   assert.match(source, /读取 \/api\/show/)
 })
 
+test('Strata 页有「打开原生网页」按钮与 webUrl 行', () => {
+  assert.match(source, /openWebUi/)
+  assert.match(source, /postStrata\('open-ui'/)
+  assert.match(source, /打开原生网页/)
+  assert.match(source, /strata\.webUrl/)
+})
+
 console.log(`\n  ${pass} passed, ${fail} failed`)
 process.exit(fail === 0 ? 0 : 1)
