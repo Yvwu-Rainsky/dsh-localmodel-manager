@@ -24,6 +24,24 @@ const PROMPTS_DIR =
   process.env.OLLAMA_PROMPTS_DIR ||
   path.join(__dirname, 'prompts');
 
+// DSH 只暴露一个固定的模型名 `Ollama-model`，真实模型由控制台选好写在这里。
+// 代理收到这个别名时，把它替换成当前选中的模型，再走后面的思考开关和提示词注入。
+const ACTIVE_MODEL_FILE = path.join(PROMPTS_DIR, 'active-model');
+const MODEL_ALIAS_RE = /^(ollama-model|ollama:model)(:latest)?$/i;
+
+function readActiveModel() {
+  try {
+    const value = fs.readFileSync(ACTIVE_MODEL_FILE, 'utf8').trim();
+    return value || '';
+  } catch {
+    return '';
+  }
+}
+
+function isModelAlias(model) {
+  return MODEL_ALIAS_RE.test(String(model || '').trim());
+}
+
 // 全局开关：存在 prompts/off 文件就停用注入
 function injectionEnabled() {
   try {
@@ -136,7 +154,10 @@ function log(msg) {
 function matchRule(rules, model) {
   if (!model) return null;
 
-  const exact = rules.find(r => r.model === model);
+  // `qwen3.5:4b` 与 `qwen3.5:4b:latest` 是同一个模型；DSH 发的别名解析成真实名后
+  // 可能带或不带 `:latest`，两侧都归一化再比，避免精确规则静默不命中。
+  const wanted = normaliseTag(model);
+  const exact = rules.find(r => normaliseTag(r.model) === wanted);
   if (exact) return exact;
 
   // 通配：qwen35-9b-* 这种
@@ -152,6 +173,14 @@ function matchRule(rules, model) {
   // 模型名，匹配不上任何模型 —— 那条人格就静默失效了，很难发现。
   // 所以兜底必须是显式声明的，不能靠文件名猜。
   return rules.find(r => r.model === '*') || null;
+}
+
+/** `qwen3.5:4b` 与 `qwen3.5:4b:latest` 归一成同一个键；无 `:` 的补 `:latest`。 */
+function normaliseTag(name) {
+  let text = String(name || '').trim().toLowerCase();
+  if (!text) return '';
+  if (text.endsWith(':latest')) text = text.slice(0, -':latest'.length);
+  return text.includes(':') ? text : `${text}:latest`;
 }
 
 function escapeRegex(s) {
@@ -319,6 +348,26 @@ const server = http.createServer((req, res) => {
       try {
         const j = JSON.parse(body.toString('utf8'));
 
+        // 0. 只认启动的那个模型：不管客户端发来的是 `Ollama-model` 还是某个
+        //    具体模型名，有 active-model 就一律改写成它。这样 DSH 只需要配一个
+        //    固定模型条目，换模型在控制台里完成，不用改 DSH 配置。
+        const active = readActiveModel();
+        if (active) {
+          j.model = active;
+        } else if (isModelAlias(j.model)) {
+          res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            error: {
+              message: '尚未选择模型：请在 DSH 的本地模型控制台里选择并启动一个模型',
+              type: 'invalid_request_error',
+            },
+          }));
+          return;
+        }
+        if (typeof j.model === 'string' && j.model.trim()) {
+          res.setHeader('x-ollama-model', encodeURIComponent(j.model.trim()));
+        }
+
         // 1. 思考模式（面板里可改，prompts/thinking.mode）
         //
         //   auto（默认）：qwen3.5 文本族关思考（否则 token 全花在思考上，
@@ -422,8 +471,24 @@ const server = http.createServer((req, res) => {
   });
 });
 
-server.listen(LISTEN_PORT, '127.0.0.1', () => {
-  log(`ollama-adapter v3 listening on 127.0.0.1:${LISTEN_PORT} -> ${UPSTREAM.host}:${UPSTREAM.port}`);
-  log(`prompts dir: ${PROMPTS_DIR}`);
-  loadPrompts();
-});
+if (require.main === module) {
+  server.listen(LISTEN_PORT, '127.0.0.1', () => {
+    log(`ollama-adapter v3 listening on 127.0.0.1:${LISTEN_PORT} -> ${UPSTREAM.host}:${UPSTREAM.port}`);
+    log(`prompts dir: ${PROMPTS_DIR}`);
+    loadPrompts();
+  });
+}
+
+// 测试可以直接 require 这个文件拿纯函数，不必再复制一份逻辑到 test 里
+// （复制会让测试和实现悄悄漂移）。被 require 时上面不会监听端口。
+module.exports = {
+  ACTIVE_MODEL_FILE,
+  PROMPTS_DIR,
+  isModelAlias,
+  matchRule,
+  normaliseTag,
+  readActiveModel,
+  readRuleHeader,
+  injectPrompt,
+  thinkingDecision,
+};

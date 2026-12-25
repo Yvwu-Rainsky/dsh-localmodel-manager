@@ -224,6 +224,40 @@ test('Panel 打开后渲染出标题与三个标签', () => {
   assert.match(json, /默认提示词/)
 })
 
+test('Ollama 页有「模型备注」输入框', () => {
+  const tree = openPanel({
+    ollama: { up: false }, adapter: { up: false },
+    strata: { up: false, state: 'unknown', port: 8080 },
+    models: [], installed: [], activeModel: null, modelNotes: {},
+  })
+  const json = JSON.stringify(tree, (k, v) => (typeof v === 'function' ? '[fn]' : v))
+  assert.match(json, /模型备注/)
+  assert.match(json, /保存备注/)
+})
+
+test('Ollama 页显示 DSH 的 Ollama-model 路由目标', () => {
+  const tree = openPanel({
+    ollama: { up: false }, adapter: { up: false },
+    strata: { up: false, state: 'unknown', port: 8080 },
+    models: [], installed: [], activeModel: 'qwen3.5:4b-q4_K_M_96k', modelNotes: {},
+  })
+  const json = JSON.stringify(tree, (k, v) => (typeof v === 'function' ? '[fn]' : v))
+  assert.match(json, /Ollama-model 当前路由到：qwen3\.5:4b-q4_K_M_96k/)
+})
+
+test('未启动时也能渲染模型下拉（离线清单）', () => {
+  const tree = openPanel({
+    ollama: { up: false }, adapter: { up: false },
+    strata: { up: false, state: 'unknown', port: 8080 },
+    models: [],
+    installed: [{ name: 'qwen3.5:4b-q4_K_M_96k', offline: true }],
+    activeModel: null, modelNotes: {},
+  })
+  const json = JSON.stringify(tree, (k, v) => (typeof v === 'function' ? '[fn]' : v))
+  assert.match(json, /离线清单/)
+  assert.match(json, /需先启动/)
+})
+
 // ─── 验证源码里的关键契约 ──────────────────────────────────────────────────
 
 test('只读预览：textarea 带 readOnly', () => {

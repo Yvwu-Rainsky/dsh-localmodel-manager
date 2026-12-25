@@ -76,6 +76,64 @@ function pickPromptsDir() {
 
 const PROMPTS_DIR = pickPromptsDir()
 
+/**
+ * DSH 只配一个固定模型条目 `Ollama-model`，真正跑哪个模型由控制台决定。
+ * 这里把选中的模型名写进 prompts/active-model，适配代理每个请求读一次并改写
+ * 请求里的 model 字段。文件放在 prompts 目录里是因为代理已经读这个目录。
+ */
+const ACTIVE_MODEL_FILE = path.join(PROMPTS_DIR, 'active-model')
+const MODEL_NOTES_FILE = path.join(PROMPTS_DIR, 'model-notes.json')
+const MODEL_NOTE_MAX = 200
+
+function readActiveModel() {
+  try {
+    return fs.readFileSync(ACTIVE_MODEL_FILE, 'utf8').trim()
+  } catch {
+    return ''
+  }
+}
+
+function writeActiveModel(name) {
+  const target = String(name || '').trim()
+  if (!target) throw new Error('模型名不能为空')
+  fs.mkdirSync(PROMPTS_DIR, { recursive: true })
+  fs.writeFileSync(ACTIVE_MODEL_FILE, `${target}\n`, 'utf8')
+  return target
+}
+
+function clearActiveModel() {
+  try { fs.unlinkSync(ACTIVE_MODEL_FILE) } catch { /* already gone */ }
+}
+
+/** 每个模型一行备注，存 JSON；空备注直接删掉，不保留空串。 */
+function readModelNotes() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(MODEL_NOTES_FILE, 'utf8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out = {}
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === 'string' && value.trim()) out[key] = value.trim().slice(0, MODEL_NOTE_MAX)
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function writeModelNote(model, note) {
+  const key = String(model || '').trim()
+  if (!key) throw new Error('模型名不能为空')
+  const notes = readModelNotes()
+  const text = typeof note === 'string' ? note.trim().slice(0, MODEL_NOTE_MAX) : ''
+  if (text) notes[key] = text
+  else delete notes[key]
+  fs.mkdirSync(PROMPTS_DIR, { recursive: true })
+  const tmp = `${MODEL_NOTES_FILE}.tmp`
+  fs.writeFileSync(tmp, JSON.stringify(notes, null, 2), 'utf8')
+  fs.renameSync(tmp, MODEL_NOTES_FILE)
+  return notes
+}
+
 /** Upper bound so a runaway paste cannot wedge the UI. */
 const PROMPTS_MAX_BYTES = 256 * 1024
 
@@ -156,14 +214,23 @@ async function readPs() {
  * this one reports what could be loaded. The picker needs both.
  */
 async function readTags() {
+  // Offline fallback: with Ollama stopped /api/tags cannot answer, but the
+  // manifests on disk still name every model. Scanning them lets the picker
+  // work before the service is up — the whole point of choosing first.
+  const disk = readDiskModels()
   try {
     const response = await fetch(`http://127.0.0.1:${OLLAMA_PORT}/api/tags`, {
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     })
-    if (!response.ok) return { models: [], error: `HTTP ${response.status}` }
+    if (!response.ok) return { models: disk, source: 'disk', error: `HTTP ${response.status}` }
     const body = await response.json()
     const models = Array.isArray(body?.models) ? body.models : []
+    const seen = new Set(models.map(model => normaliseTag(model.name ?? model.model)))
+    for (const model of disk) {
+      if (!seen.has(normaliseTag(model.name))) models.push(model)
+    }
     return {
+      source: 'api',
       models: models.map(model => ({
         name: model.name ?? model.model ?? 'unknown',
         size: model.size ?? 0,
@@ -171,11 +238,50 @@ async function readTags() {
         parameterSize: model.details?.parameter_size ?? '',
         quantization: model.details?.quantization_level ?? '',
         modifiedAt: model.modified_at ?? '',
+        offline: model.offline === true,
       })),
     }
   } catch (error) {
-    return { models: [], error: error instanceof Error ? error.message : String(error) }
+    return { models: disk, source: 'disk', error: error instanceof Error ? error.message : String(error) }
   }
+}
+
+/**
+ * Read model names from the manifests on disk (both v1 and v2 layouts).
+ *
+ * A manifest path is `<registry>/<namespace>/<name>/<tag>`; `ollama.com/library`
+ * is the implicit default, so only non-default registries keep a prefix.
+ */
+function readDiskModels() {
+  const roots = [
+    path.join(OLLAMA_HOME, 'models', 'manifests'),
+    path.join(OLLAMA_HOME, 'models', 'manifests-v2'),
+  ]
+  const found = new Map()
+  const walk = (dir, root) => {
+    let entries
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(full, root)
+        continue
+      }
+      const rel = path.relative(root, full).split(path.sep).filter(Boolean)
+      if (rel.length < 3) continue
+      const tag = rel[rel.length - 1]
+      const name = rel[rel.length - 2]
+      const prefix = rel.slice(0, -2).join('/')
+      const label = prefix === 'ollama.com/library'
+        ? `${name}:${tag}`
+        : `${prefix}/${name}:${tag}`
+      if (!found.has(label)) {
+        found.set(label, { name: label, size: 0, family: '', parameterSize: '', quantization: '', modifiedAt: '', offline: true })
+      }
+    }
+  }
+  for (const root of roots) walk(root, root)
+  return [...found.values()].sort((a, b) => a.name.localeCompare(b.name))
 }
 
 /**
@@ -294,12 +400,15 @@ async function selectModel(name, keepAlive = DEFAULT_KEEP_ALIVE) {
     log(`select ${target}: 等待卸载超时，仍常驻 ${evicted.resident.join(', ')}`)
   }
 
-  await loadModel(target, keepAlive)
-  const after = await readPs()
-  return {
-    ok: true,
-    selected: target,
-    unloaded,
+          await loadModel(target, keepAlive)
+          // 选中的模型就是 DSH 唯一模型条目 `Ollama-model` 的路由目标。
+          writeActiveModel(target)
+          const after = await readPs()
+          return {
+            ok: true,
+            selected: target,
+            activeModel: target,
+            unloaded,
     evictedInTime: evicted.ok,
     stillResident: evicted.resident,
     models: after.models,
@@ -468,15 +577,21 @@ async function readGpu() {
   })
 }
 
-/** Run the idempotent keep-alive script and collect its console output. */
-function runEnsureScript() {
+/**
+ * Run the idempotent keep-alive script and collect its console output.
+ * `warmModel` is passed through so the script preloads the model the user
+ * picked in the panel instead of its hardcoded default.
+ */
+function runEnsureScript(warmModel) {
   return new Promise(resolve => {
     const chunks = []
+    const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ENSURE_SCRIPT]
+    if (warmModel) args.push('-WarmModel', String(warmModel))
     let child
     try {
       child = spawn(
         'powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ENSURE_SCRIPT],
+        args,
         { windowsHide: true },
       )
     } catch (error) {
@@ -808,6 +923,9 @@ export function apply(ctx) {
             // Everything on disk, so the picker can offer a model before it loads.
             installed: tags.models,
             installedError: tags.error ?? null,
+            // DSH 只配一个 `Ollama-model` 条目；真正路由到哪个模型看这里。
+            activeModel: readActiveModel() || null,
+            modelNotes: readModelNotes(),
             keepAlive: DEFAULT_KEEP_ALIVE,
             // Read from disk each poll so the panel never shows a stale switch
             // after the file was edited by hand.
@@ -830,13 +948,32 @@ export function apply(ctx) {
       path: '/ollama-console/start',
       handler: async (request, response) => {
         if (!requireMethod(request, response, 'POST')) return
+        const body = await readJsonBody(request)
+        const wanted = typeof body?.name === 'string' ? body.name.trim() : ''
         // Fire-and-forget: the script takes seconds and the panel already polls
         // /status, so waiting here only risks a stalled fetch with no upside.
         // Log the outcome for anyone reading the file trail.
-        void runEnsureScript().then(result => {
+        void runEnsureScript(wanted).then(async result => {
           log(`start -> ${result.ok ? 'ok' : 'failed'}: ${result.output.replace(/\s+/g, ' ').slice(0, 200)}`)
+          if (!result.ok || !wanted) return
+          try {
+            const selected = await selectModel(wanted)
+            log(
+              `start+select ${selected.selected}: 卸载 ${selected.unloaded.length} 个` +
+              `, 常驻 ${selected.models.map(model => model.name).join(', ') || '无'}`,
+            )
+          } catch (error) {
+            log(`start+select ${wanted} -> failed: ${error instanceof Error ? error.message : String(error)}`)
+          }
         })
-        sendJson(response, 202, { ok: true, accepted: 'start', note: '已在后台执行，稍后看状态' })
+        sendJson(response, 202, {
+          ok: true,
+          accepted: 'start',
+          selected: wanted || null,
+          note: wanted
+            ? `已在后台启动，随后加载 ${wanted}`
+            : '已在后台执行，稍后看状态',
+        })
       },
     })
 
@@ -1077,12 +1214,27 @@ export function apply(ctx) {
           } else if (action === 'thinking') {
             const applied = writeThinking(body.mode)
             log(`thinking -> ${applied}`)
+          } else if (action === 'note') {
+            const notes = writeModelNote(body.model, body.note)
+            log(`note ${body.model} -> ${notes[body.model] ? 'saved' : 'cleared'}`)
+          } else if (action === 'activate') {
+            writeActiveModel(body.model)
+            log(`active model -> ${body.model}`)
+          } else if (action === 'deactivate') {
+            clearActiveModel()
+            log('active model cleared')
           } else {
             const file = writeRule(body)
             log(`wrote ${file}`)
           }
           const after = readPrompts()
-          sendJson(response, 200, { ok: true, ...after, dir: PROMPTS_DIR })
+          sendJson(response, 200, {
+            ok: true,
+            ...after,
+            dir: PROMPTS_DIR,
+            activeModel: readActiveModel() || null,
+            modelNotes: readModelNotes(),
+          })
         } catch (error) {
           log(`POST /prompts failed: ${error.message}`)
           sendJson(response, 400, { ok: false, error: error.message })

@@ -215,6 +215,16 @@ window.__ModuleLoader__.load({
       return readJson(response, '切换模型')
     }
 
+    /** Save or clear one model's note (stored in prompts/model-notes.json). */
+    async function postModelNote(model, note) {
+      return postPrompts({ action: 'note', model, note })
+    }
+
+    /** Point the single DSH model entry at this model without loading it. */
+    async function postActivateModel(model) {
+      return postPrompts({ action: 'activate', model })
+    }
+
     /**
      * Drive the Strata runtime. These wait for the real outcome — starting loads
      * a 38 GB model and stopping drains it — so the deadline is minutes, not the
@@ -686,6 +696,8 @@ window.__ModuleLoader__.load({
       // landing mid-selection cannot yank the user's choice back.
       const [picked, setPicked] = useState('')
       const [swapping, setSwapping] = useState(false)
+      // Note draft for the picked model; reloaded from status when the pick changes.
+      const [noteDraft, setNoteDraft] = useState('')
       // Optimistic local copy of the thinking switch; the poll refreshes it, but
       // clicking a button must flip the highlight immediately, not 5 s later.
       const [thinking, setThinking] = useState('auto')
@@ -737,9 +749,50 @@ window.__ModuleLoader__.load({
       // not overwrite their choice.
       useEffect(() => {
         if (picked) return
+        const active = typeof status?.activeModel === 'string' && status.activeModel
+          ? status.activeModel
+          : null
         const resident = Array.isArray(status?.models) ? status.models[0] : null
-        if (resident && resident.name) setPicked(resident.name)
+        const installedFirst = Array.isArray(status?.installed) ? status.installed[0] : null
+        const name = active || (resident && resident.name) || (installedFirst && installedFirst.name)
+        if (name) setPicked(name)
       }, [status, picked])
+
+      // Keep the note box in sync with the picked model and the latest status.
+      useEffect(() => {
+        const notes = status?.modelNotes && typeof status.modelNotes === 'object' ? status.modelNotes : {}
+        setNoteDraft(picked && typeof notes[picked] === 'string' ? notes[picked] : '')
+      }, [picked, status])
+
+      const saveNote = useCallback(async () => {
+        if (!picked) return
+        setBusy('note')
+        try {
+          const result = await postModelNote(picked, noteDraft)
+          if (!mounted.current) return
+          setStatus(prev => ({ ...prev, modelNotes: result.modelNotes || {} }))
+          setNotice(noteDraft.trim() ? `已保存 ${picked} 的备注` : `已清除 ${picked} 的备注`)
+        } catch (error) {
+          if (mounted.current) setLog(`保存备注失败：${error && error.message ? error.message : error}`)
+        } finally {
+          if (mounted.current) setBusy('')
+        }
+      }, [picked, noteDraft])
+
+      const activateOnly = useCallback(async () => {
+        if (!picked) return
+        setBusy('activate')
+        try {
+          const result = await postActivateModel(picked)
+          if (!mounted.current) return
+          setStatus(prev => ({ ...prev, activeModel: result.activeModel || picked }))
+          setNotice(`当前模型已设为 ${picked}（未加载，DSH 的 Ollama-model 会路由到它）`)
+        } catch (error) {
+          if (mounted.current) setLog(`设置当前模型失败：${error && error.message ? error.message : error}`)
+        } finally {
+          if (mounted.current) setBusy('')
+        }
+      }, [picked])
 
       const act = useCallback(async (verb) => {
         console.log(`[ollama-console] act(${verb}) build=${BUILD}`)
@@ -747,9 +800,15 @@ window.__ModuleLoader__.load({
         // and runs the script in the background. The panel's own poll reports
         // the real state, so the button must never wait on the outcome.
         setBusy(verb)
-        setLog(`已发送 ${verb}，状态会自动更新…`)
+        setLog(verb === 'start' && picked
+          ? `已发送启动，随后会加载 ${picked}…`
+          : `已发送 ${verb}，状态会自动更新…`)
         try {
-          const response = await fetchTimed(`${API}/${verb}`, { method: 'POST' }, 15000)
+          const response = await fetchTimed(`${API}/${verb}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(verb === 'start' && picked ? { name: picked } : {}),
+          }, 15000)
           console.log(`[ollama-console] act(${verb}) -> HTTP ${response.status}`)
           // Drain the body so the connection is released, but don't depend on it.
           response.json().catch(() => null)
@@ -761,7 +820,7 @@ window.__ModuleLoader__.load({
         }
         // Kick a status read shortly after so the UI reflects the change.
         setTimeout(() => { void refresh() }, 1500)
-      }, [refresh])
+      }, [refresh, picked])
 
       /** Flip the thinking switch; optimistic so the highlight moves at once. */
       const setThinkingMode = useCallback(async (mode) => {
@@ -834,6 +893,8 @@ window.__ModuleLoader__.load({
       const gpu = status?.gpu
       const models = Array.isArray(status?.models) ? status.models : []
       const installed = Array.isArray(status?.installed) ? status.installed : []
+      const activeModel = typeof status?.activeModel === 'string' ? status.activeModel : ''
+      const modelNotes = status?.modelNotes && typeof status.modelNotes === 'object' ? status.modelNotes : {}
 
       return h('div', { style: styles.overlay, onClick: () => setOpen(false) },
         h('div', { style: { ...styles.card, width: 560 }, onClick: e => e.stopPropagation() },
@@ -922,7 +983,7 @@ window.__ModuleLoader__.load({
             h('div', { style: { ...styles.label, marginBottom: 6 } }, '选取模型'),
             installed.length === 0
               ? h('div', { style: { opacity: 0.5, fontSize: 12 } },
-                  ollamaUp ? '读取模型列表失败' : 'Ollama 未运行')
+                  ollamaUp ? '读取模型列表失败' : 'Ollama 未运行，且磁盘上没有找到模型')
               : h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
                   h('select', {
                     style: { ...styles.select, flex: '1 1 auto' },
@@ -937,18 +998,53 @@ window.__ModuleLoader__.load({
                         model.parameterSize || null,
                         model.quantization || null,
                         fmtSize(model.size) || null,
+                        model.offline ? '离线清单' : null,
                       ].filter(Boolean).join(' · '))),
                   ),
                   h('button', {
                     type: 'button', style: styles.btn(true),
-                    disabled: swapping || Boolean(busy) || !picked,
+                    disabled: swapping || Boolean(busy) || !picked || !ollamaUp,
                     onClick: swapTo,
-                  }, swapping ? '切换中…' : '切换'),
+                  }, swapping ? '切换中…' : (ollamaUp ? '切换' : '需先启动')),
+                  h('button', {
+                    type: 'button', style: styles.btn(false),
+                    disabled: Boolean(busy) || !picked || picked === activeModel,
+                    onClick: activateOnly,
+                    title: '不加载模型，只把 DSH 的 Ollama-model 指向它',
+                  }, busy === 'activate' ? '设置中…' : '设为当前'),
                 ),
             h('div', { style: styles.hint },
               swapping
                 ? '正在卸载其他模型并等待显存释放，冷盘加载可能要几十秒…'
-                : '切换会先卸载其他已加载模型，避免两个模型抢显存被挤到 CPU'),
+                : '切换会先卸载其他已加载模型，避免两个模型抢显存被挤到 CPU。Ollama 没启动时仍可先选模型，点「启动」会加载它'),
+            activeModel
+              ? h('div', { style: { ...styles.hint, marginTop: 4 } },
+                  `DSH 的 Ollama-model 当前路由到：${activeModel}`)
+              : h('div', { style: { ...styles.hint, marginTop: 4 } },
+                  'DSH 的 Ollama-model 还没指向任何模型（启动或点「设为当前」后生效）'),
+          ),
+
+          // 每个模型一条备注，存 prompts/model-notes.json，只是给人看的。
+          h('div', { style: styles.section },
+            h('div', { style: { ...styles.label, marginBottom: 6 } }, '模型备注'),
+            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+              h('input', {
+                style: { ...styles.input, flex: '1 1 auto' },
+                value: noteDraft,
+                maxLength: 200,
+                placeholder: picked ? `给 ${picked} 写一句备注` : '先选一个模型',
+                disabled: !picked || Boolean(busy),
+                onChange: e => setNoteDraft(e.target.value),
+              }),
+              h('button', {
+                type: 'button', style: styles.btn(false),
+                disabled: !picked || Boolean(busy),
+                onClick: saveNote,
+              }, busy === 'note' ? '保存中…' : '保存备注'),
+            ),
+            picked && modelNotes[picked]
+              ? h('div', { style: styles.hint }, `已保存：${modelNotes[picked]}`)
+              : h('div', { style: styles.hint }, '备注只在这里显示，不会注入提示词'),
           ),
 
           // Thinking switch. Qwen3.5 spends the whole budget in `thinking` and

@@ -199,6 +199,36 @@ await test('保存后立即可读（无缓存滞后）', async () => {
   assert.equal(r.json.rules.find(x => x.model === 'fresh').prompt, '刚写的')
 })
 
+// ─── active-model 与模型备注 ────────────────────────────────────────────────
+
+await test('activate 写入 active-model，status 能读到', async () => {
+  const r = await call(postRoute(), { action: 'activate', model: 'qwen3.5:4b-q4_K_M_96k' }, 'POST')
+  assert.equal(r.status, 200)
+  assert.equal(r.json.activeModel, 'qwen3.5:4b-q4_K_M_96k')
+  assert.equal(fs.readFileSync(path.join(tmp, 'active-model'), 'utf8').trim(), 'qwen3.5:4b-q4_K_M_96k')
+  const s = await call(routes.get('/ollama-console/status'))
+  assert.equal(s.json.activeModel, 'qwen3.5:4b-q4_K_M_96k')
+})
+
+await test('deactivate 清除 active-model', async () => {
+  const r = await call(postRoute(), { action: 'deactivate' }, 'POST')
+  assert.equal(r.json.activeModel, null)
+  assert.equal(fs.existsSync(path.join(tmp, 'active-model')), false)
+})
+
+await test('note 保存与清除模型备注', async () => {
+  const r1 = await call(postRoute(), { action: 'note', model: 'qwen3.5:4b-q4_K_M_96k', note: '日常对话用' }, 'POST')
+  assert.equal(r1.json.modelNotes['qwen3.5:4b-q4_K_M_96k'], '日常对话用')
+  const r2 = await call(postRoute(), { action: 'note', model: 'qwen3.5:4b-q4_K_M_96k', note: '' }, 'POST')
+  assert.equal(r2.json.modelNotes['qwen3.5:4b-q4_K_M_96k'], undefined)
+})
+
+await test('note 超长被截断到 200 字', async () => {
+  const long = 'x'.repeat(300)
+  const r = await call(postRoute(), { action: 'note', model: 'm', note: long }, 'POST')
+  assert.equal(r.json.modelNotes.m.length, 200)
+})
+
 // ─── Strata 控制路由 ───────────────────────────────────────────────────────
 //
 // These run against the real `strata` CLI, so they only assert the contract the

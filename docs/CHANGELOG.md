@@ -1,5 +1,25 @@
 # 变更日志
 
+## 1.5.0 — 2026-12-25
+
+### 一个模型条目 `Ollama-model`，换模型不再改 DSH 配置
+
+DSH 的 Ollama provider 里只保留一个固定条目 `Ollama-model`。控制台里选中并
+启动哪个模型，代理就把请求路由到哪个模型——换模型不再需要改
+`cordis.patch.yml`。选中的模型名写在 `prompts/active-model`，代理每个请求读
+一次。
+
+- 模型选择支持离线清单：Ollama 没启动时也能先选，点「启动」时通过
+  `ensure-running.ps1 -WarmModel <模型>` 加载所选模型。
+- 新增「设为当前」按钮：不加载模型，只改 `active-model`。
+- 每个模型可写一条备注（`prompts/model-notes.json`，最长 200 字，仅展示）。
+- `matchRule` 把 `x` 与 `x:latest` 视为同一个模型；适配代理可被 `require`
+  以测试纯函数，不再复制实现。
+
+DSH 的 Ollama provider 相应改为只有一个 `id: Ollama-model` 的条目，旧的
+`qwen35-4b-unc-vision:latest`、`qwen3.5:4b-q4_K_M_96k` 条目和
+`allowedModels` 里的旧模型名一并移除。
+
 ## 1.4.0 — 2026-12-25
 
 ### 改名为 dsh-localmodel-manager

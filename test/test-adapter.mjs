@@ -1,6 +1,15 @@
 // 代理注入逻辑的离线测试：不启动服务，直接验证纯函数行为。
 // 运行: node test-adapter.mjs
 import assert from 'node:assert'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createRequire } from 'node:module'
+
+const require = createRequire(import.meta.url)
+const adapterDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adapter-'))
+process.env.OLLAMA_PROMPTS_DIR = adapterDir
+const adapter = require('../ollama-adapter.v3.cjs')
 
 // 从 v2 里复制出的纯逻辑（保持同步；改动两边必须一起改）
 function escapeRegex(s) {
@@ -150,6 +159,28 @@ test('多条 system 只改第一条', () => {
   const out = injectPrompt(msgs, 'MINE', 'replace')
   assert.equal(out[0].content, 'MINE')
   assert.equal(out[1].content, 'SECOND')
+})
+
+// ─── 固定别名与 active-model ────────────────────────────────────────────────
+
+test('matchRule 把 x 和 x:latest 视为同一个模型', () => {
+  const r = [{ model: 'qwen3.5:4b', prompt: 'A' }]
+  assert.equal(adapter.matchRule(r, 'qwen3.5:4b:latest').prompt, 'A')
+  assert.equal(adapter.matchRule(r, 'qwen3.5:4b').prompt, 'A')
+})
+
+test('Ollama-model 被识别为固定别名', () => {
+  assert.equal(adapter.isModelAlias('Ollama-model'), true)
+  assert.equal(adapter.isModelAlias('ollama-model:latest'), true)
+  assert.equal(adapter.isModelAlias('ollama:model'), true)
+  assert.equal(adapter.isModelAlias('qwen3.5:4b'), false)
+})
+
+test('active-model 文件决定真实模型', () => {
+  fs.writeFileSync(path.join(adapterDir, 'active-model'), 'qwen3.5:4b-q4_K_M_96k\n', 'utf8')
+  assert.equal(adapter.readActiveModel(), 'qwen3.5:4b-q4_K_M_96k')
+  fs.rmSync(path.join(adapterDir, 'active-model'))
+  assert.equal(adapter.readActiveModel(), '')
 })
 
 console.log(`\n  ${pass} passed, ${fail} failed`)
