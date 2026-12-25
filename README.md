@@ -152,6 +152,17 @@ Everything happens by editing `.txt` files; the panel only opens and previews th
 改完立即生效，不用重启。
 Effective immediately — no restart.
 
+### 治理 / Governance
+
+面板「默认提示词」页会标出需要处理的规则：
+
+- **无对应模型**：规则名匹配不到任何已安装模型（精确名才判定；通配 `*` 不标）。
+  点「归档」把文件移到 `<OllamaHome>\prompts-archive\`，可恢复，不会直接删除。
+- **内容过短**（< 32 字节）：疑似被截断，例如曾出现只含一个 `n` 的 1 字节文件。
+- **含 `#mode:` 行**：1.2.0 已移除该指令，残留行会被当正文注入。
+
+适配代理遇到小于 32 字节的 `.txt` 会跳过并写日志；`#model:` 头仍优先于文件名。
+
 ### 文件位置 / Location
 
 ```

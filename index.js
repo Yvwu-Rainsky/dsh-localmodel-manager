@@ -544,8 +544,9 @@ async function selectModel(name, keepAlive = DEFAULT_KEEP_ALIVE) {
 
 /** `qwen3.5:4b-q4_K_M` and `qwen3.5:4b-q4_K_M` are one model; `x` and `x:latest` too. */
 function normaliseTag(name) {
-  const text = String(name || '').trim().toLowerCase()
+  let text = String(name || '').trim().toLowerCase()
   if (!text) return ''
+  if (text.endsWith(':latest')) text = text.slice(0, -':latest'.length)
   return text.includes(':') ? text : `${text}:latest`
 }
 
@@ -860,7 +861,18 @@ function fileNameFor(model) {
   return { ok: true, file: `${safePart}.txt`, needsModelLine: isPattern }
 }
 
-/** Read the directory into one document. Never throws. */
+/** A prompt file shorter than this is almost certainly truncated (a 1-byte `n` happened once). */
+const PROMPT_MIN_BYTES = 32
+
+/**
+ * Read the directory into one document. Never throws.
+ *
+ * Each rule carries governance facts the panel shows: raw byte size, whether
+ * the first line is an explicit `#model:` header, whether a legacy `#mode:` line
+ * is still present (removed in 1.2.0 but old files can linger), and whether the
+ * text looks truncated. `orphan` is computed by the route, which knows what
+ * Ollama has installed.
+ */
 function readPrompts() {
   let files
   try {
@@ -885,12 +897,25 @@ function readPrompts() {
     if (!text.trim()) continue
     const parsed = parseRuleFile(name, text)
     if (!parsed.prompt.trim()) continue
+    const bytes = Buffer.byteLength(text, 'utf8')
+    const lines = text.split(/\r?\n/)
+    const hasModelHeader = /^#\s*model\s*:/i.test((lines[0] || '').trim())
+    const hasModeLine = lines.some(line => /^#\s*mode\s*:/i.test(line.trim()))
+    const warning = bytes < PROMPT_MIN_BYTES
+      ? `内容只有 ${bytes} 字节，疑似被截断`
+      : hasModeLine
+        ? '含有已废弃的 #mode: 行（现在固定 prepend，该行会被当正文）'
+        : ''
     rules.push({
       id: parsed.model,
       model: parsed.model,
       label: '',
       prompt: parsed.prompt,
       file: name,
+      bytes,
+      chars: text.length,
+      hasModelHeader,
+      warning,
     })
   }
 
@@ -900,6 +925,41 @@ function readPrompts() {
   doc.thinking = readThinking()
   if (errors.length) doc.error = `部分文件读取失败: ${errors.join('; ')}`
   return doc
+}
+
+/** Mark rules whose model is not installed (exact match only; wildcards never orphan). */
+function annotateOrphans(rules, installed) {
+  const known = new Set((installed || []).map(model => normaliseTag(model.name || model)))
+  for (const rule of rules) {
+    if (rule.model.includes('*')) {
+      rule.orphan = false
+      continue
+    }
+    rule.orphan = known.size > 0 && !known.has(normaliseTag(rule.model))
+  }
+  return rules
+}
+
+/** Move one prompt file into the sibling archive directory (recoverable, not deleted). */
+function archiveRuleFile(fileName) {
+  const raw = String(fileName || '')
+  if (!raw || raw.includes('..') || raw.includes('/') || raw.includes('\\')) {
+    throw new Error(`文件名不合法: ${fileName}`)
+  }
+  const base = path.basename(raw)
+  if (!base.toLowerCase().endsWith('.txt')) {
+    throw new Error(`文件名不合法: ${fileName}`)
+  }
+  const source = path.join(PROMPTS_DIR, base)
+  if (!fs.existsSync(source)) throw new Error(`${base} 不存在`)
+  const archiveDir = path.join(path.dirname(PROMPTS_DIR), 'prompts-archive')
+  fs.mkdirSync(archiveDir, { recursive: true })
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+  let target = path.join(archiveDir, `${base}.${stamp}`)
+  let n = 1
+  while (fs.existsSync(target)) target = path.join(archiveDir, `${base}.${stamp}-${n++}`)
+  fs.renameSync(source, target)
+  return target
 }
 
 /** Write one rule to its .txt file. Prompt text goes in verbatim — no escaping. */
@@ -1450,6 +1510,12 @@ export function apply(ctx) {
 
         if (verb === 'GET') {
           const url = new URL(request.url || '/', 'http://127.0.0.1')
+          const tags = await readTags()
+          const withGovernance = () => {
+            const doc = readPrompts()
+            doc.rules = annotateOrphans(doc.rules || [], tags.models)
+            return doc
+          }
           // ?debug=1 proves which directory this process actually reads.
           if (url.searchParams.get('debug') === '1') {
             let listing = null
@@ -1471,11 +1537,11 @@ export function apply(ctx) {
               listing,
               cwd: process.cwd(),
               pid: process.pid,
-              doc: readPrompts(),
+              doc: withGovernance(),
             })
             return
           }
-          sendJson(response, 200, { ...readPrompts(), dir: PROMPTS_DIR })
+          sendJson(response, 200, { ...withGovernance(), dir: PROMPTS_DIR })
           return
         }
 
@@ -1504,11 +1570,16 @@ export function apply(ctx) {
           } else if (action === 'deactivate') {
             clearActiveModel()
             log('active model cleared')
+          } else if (action === 'archive') {
+            const moved = archiveRuleFile(body.file || body.model)
+            log(`archived ${body.file || body.model} -> ${moved}`)
           } else {
             const file = writeRule(body)
             log(`wrote ${file}`)
           }
           const after = readPrompts()
+          const tags = await readTags()
+          after.rules = annotateOrphans(after.rules || [], tags.models)
           sendJson(response, 200, {
             ok: true,
             ...after,

@@ -183,5 +183,12 @@ test('active-model 文件决定真实模型', () => {
   assert.equal(adapter.readActiveModel(), '')
 })
 
+test('readRuleHeader 不再解析 #mode 行（它现在是正文）', () => {
+  const { model, mode, body } = adapter.readRuleHeader('m.txt', '#model: m\n#mode: append\n正文')
+  assert.equal(model, 'm')
+  assert.equal(mode, 'prepend')
+  assert.match(body, /#mode: append/)
+})
+
 console.log(`\n  ${pass} passed, ${fail} failed`)
 process.exit(fail === 0 ? 0 : 1)

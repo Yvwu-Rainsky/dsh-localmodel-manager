@@ -1,5 +1,17 @@
 # 变更日志
 
+## 1.6.4 — 2026-12-25
+
+### 提示词治理
+
+- `readPrompts()` 每条规则新增 `bytes` / `chars` / `hasModelHeader` / `warning`；
+  `GET /ollama-console/prompts` 对照已安装模型标出 `orphan`。
+- 面板「默认提示词」页：孤儿规则标红并显示「无对应模型」，可一键「归档」到
+  `prompts-archive/`（可恢复，不删除）；过短（<32 字节）或含废弃 `#mode:` 的规则显示告警。
+- `POST /ollama-console/prompts` 新增 `action: 'archive'`；文件名校验拒绝路径分隔符。
+- 适配代理不再解析 `#mode:` 行（它现在是正文），遇到 <32 字节的 `.txt` 跳过并写日志。
+- `normaliseTag` 统一把 `x:latest` 归一成 `x`，与适配代理一致。
+
 ## 1.6.3 — 2026-12-25
 
 ### Strata 原生网页入口

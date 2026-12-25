@@ -316,5 +316,12 @@ test('Strata 页有「打开原生网页」按钮与 webUrl 行', () => {
   assert.match(source, /strata\.webUrl/)
 })
 
+test('提示词页有孤儿警告、归档按钮与字节数', () => {
+  assert.match(source, /无对应模型/)
+  assert.match(source, /archiveRule/)
+  assert.match(source, /prompts-archive/)
+  assert.match(source, /字节/)
+})
+
 console.log(`\n  ${pass} passed, ${fail} failed`)
 process.exit(fail === 0 ? 0 : 1)

@@ -71,14 +71,8 @@ function readRuleHeader(name, text) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     const modelMatch = /^#\s*model\s*:\s*(.+)$/i.exec(line);
-    const modeMatch = /^#\s*mode\s*:\s*(prepend|append|replace)\s*$/i.exec(line);
     if (modelMatch) {
       model = modelMatch[1].trim();
-      consumed = i + 1;
-      continue;
-    }
-    if (modeMatch) {
-      mode = modeMatch[1].toLowerCase();
       consumed = i + 1;
       continue;
     }
@@ -131,6 +125,13 @@ function loadPrompts() {
     if (!text.trim()) continue; // 空文件当作没有规则
     const { model, mode, body } = readRuleHeader(name, text);
     if (!body.trim()) continue;
+    if (Buffer.byteLength(text, 'utf8') < 32) {
+      log(`prompt file ${name} is only ${Buffer.byteLength(text, 'utf8')} byte(s) — skipped as truncated`);
+      continue;
+    }
+    if (text.split(/\r?\n/).some(line => /^#\s*mode\s*:/i.test(line.trim()))) {
+      log(`prompt file ${name} still has a legacy #mode: line — it is injected as body text now`);
+    }
     rules.push({ model, mode, prompt: body });
   }
 

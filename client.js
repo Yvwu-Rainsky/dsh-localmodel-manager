@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
     const API = '/ollama-console'
 
     // Shown in the panel footer so a stale browser bundle is obvious at a glance.
-    const BUILD = 'v14-strata-webui-2026-12-25'
+    const BUILD = 'v15-prompt-governance-2026-12-25'
 
     // The footer button and the overlay panel live in two different slots, so
     // they cannot share React state. This tiny bus is the whole coupling.
@@ -276,6 +276,11 @@ window.__ModuleLoader__.load({
       return postPrompts({ action: 'toggle', enabled })
     }
 
+    /** Move an orphan rule's file into prompts-archive (recoverable). */
+    async function archivePrompts(model, file) {
+      return postPrompts({ action: 'archive', model, file })
+    }
+
     /** Ask the host to open a rule's .txt in the OS editor (or reveal the folder). */
     async function openPrompts(model, file) {
       const response = await fetchTimed(`${API}/open`, {
@@ -387,6 +392,25 @@ window.__ModuleLoader__.load({
         }
       }, [doc])
 
+      const archiveRule = useCallback(async (rule) => {
+        if (!rule) return
+        if (typeof window !== 'undefined' && typeof window.confirm === 'function'
+          && !window.confirm(`把 ${rule.file || rule.model} 移入 prompts-archive？`)) return
+        setBusy(`archive:${rule.model}`)
+        setError('')
+        setNotice('')
+        try {
+          const result = await archivePrompts(rule.model, rule.file)
+          if (!mounted.current) return
+          setDoc(result)
+          setNotice(`已归档 ${rule.file || rule.model} 到 prompts-archive`)
+        } catch (e) {
+          if (mounted.current) setError(e instanceof Error ? e.message : String(e))
+        } finally {
+          if (mounted.current) setBusy('')
+        }
+      }, [])
+
       if (!doc) {
         return h('div', { style: { opacity: 0.6, fontSize: 12, padding: '10px 0' } }, '加载中…')
       }
@@ -420,6 +444,15 @@ window.__ModuleLoader__.load({
         ),
 
         // ── 规则列表 ────────────────────────────────────────────────────
+        rules.some(r => r.orphan)
+          ? h('div', {
+              style: {
+                ...styles.hint, marginBottom: 8, padding: '6px 8px', borderRadius: 6,
+                background: 'rgba(229,83,75,0.12)', border: '1px solid rgba(229,83,75,0.35)',
+                color: '#e5a3a0',
+              },
+            }, `有 ${rules.filter(r => r.orphan).length} 条规则对应的模型未安装（已标红，可归档到 prompts-archive）`)
+          : null,
         rules.length === 0
           ? h('div', { style: { opacity: 0.55, fontSize: 12, padding: '10px 0', lineHeight: 1.7 } },
               '目录里还没有 .txt 文件。',
@@ -432,18 +465,38 @@ window.__ModuleLoader__.load({
                 style: {
                   ...styles.ruleRow,
                   cursor: 'pointer',
+                  ...(r.orphan
+                    ? { border: '1px solid rgba(229,83,75,0.45)', background: 'rgba(229,83,75,0.08)' }
+                    : {}),
                   outline: r.model === selected ? '1px solid rgba(36,123,191,0.85)' : 'none',
                 },
               },
                 h('span', { style: { ...styles.mono, flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis' } }, r.model),
+                r.orphan
+                  ? h('span', { style: { fontSize: 10, flex: '0 0 auto', color: '#e5534b', fontWeight: 600 } }, '无对应模型')
+                  : null,
+                r.warning
+                  ? h('span', {
+                      style: { fontSize: 10, flex: '0 0 auto', color: '#e5a3a0' },
+                      title: r.warning,
+                    }, '!')
+                  : null,
                 h('span', { style: { opacity: 0.5, fontSize: 11, flex: '0 0 auto' } },
-                  `${(r.prompt || '').length} 字`),
+                  `${r.bytes ?? (r.prompt || '').length} 字节`),
                 h('button', {
                   type: 'button',
                   style: { ...styles.smallBtn, flex: '0 0 auto' },
                   disabled: Boolean(busy),
                   onClick: e => { e.stopPropagation(); openFile(r.model, r.file) },
                 }, busy === `open:${r.model}` ? '打开中…' : '编辑'),
+                r.orphan
+                  ? h('button', {
+                      type: 'button',
+                      style: { ...styles.smallBtn, flex: '0 0 auto' },
+                      disabled: Boolean(busy),
+                      onClick: e => { e.stopPropagation(); archiveRule(r) },
+                    }, busy === `archive:${r.model}` ? '归档中…' : '归档')
+                  : null,
               ))),
 
         // ── 预览 ────────────────────────────────────────────────────────
@@ -474,6 +527,9 @@ window.__ModuleLoader__.load({
 
               h('div', { style: { ...styles.hint, lineHeight: 1.8 } },
                 '正文就在文件里，点下面的「编辑文件」打开它。'),
+              current.warning
+                ? h('div', { style: styles.errorText }, `注意：${current.warning}`)
+                : null,
 
               h('div', { style: { ...styles.actions, marginTop: 10 } },
                 h('button', {

@@ -229,6 +229,43 @@ await test('note 超长被截断到 200 字', async () => {
   assert.equal(r.json.modelNotes.m.length, 200)
 })
 
+// ─── 提示词治理 ─────────────────────────────────────────────────────────────
+
+await test('过短的提示词文件带 warning 标记', async () => {
+  fs.writeFileSync(path.join(tmp, 'tiny.txt'), 'n', 'utf8')
+  const r = await call(getRoute())
+  const rule = r.json.rules.find(x => x.model === 'tiny')
+  assert.ok(rule, '应读到 tiny')
+  assert.match(rule.warning, /疑似被截断/)
+  assert.equal(rule.bytes, 1)
+  fs.rmSync(path.join(tmp, 'tiny.txt'))
+})
+
+await test('含 #mode: 的文件带 warning 标记', async () => {
+  fs.writeFileSync(path.join(tmp, 'legacy.txt'), '#mode: append\n正文内容足够长足够长足够长足够长足够长', 'utf8')
+  const r = await call(getRoute())
+  const rule = r.json.rules.find(x => x.model === 'legacy')
+  assert.ok(rule)
+  assert.match(rule.warning, /#mode/)
+  fs.rmSync(path.join(tmp, 'legacy.txt'))
+})
+
+await test('archive 把规则移入 prompts-archive', async () => {
+  fs.writeFileSync(path.join(tmp, 'orphan-test.txt'), '这条规则没有对应模型，内容足够长足够长足够长', 'utf8')
+  const r = await call(postRoute(), { action: 'archive', model: 'orphan-test', file: 'orphan-test.txt' }, 'POST')
+  assert.equal(r.status, 200)
+  assert.equal(fs.existsSync(path.join(tmp, 'orphan-test.txt')), false)
+  const archiveDir = path.join(path.dirname(tmp), 'prompts-archive')
+  assert.ok(fs.existsSync(archiveDir), '应创建 prompts-archive')
+  assert.ok(fs.readdirSync(archiveDir).some(name => name.startsWith('orphan-test.txt.')), '应归档到 prompts-archive')
+})
+
+await test('archive 拒绝非法文件名', async () => {
+  const r = await call(postRoute(), { action: 'archive', file: '../evil.txt' }, 'POST')
+  assert.equal(r.status, 400)
+  assert.match(r.json.error, /文件名不合法/)
+})
+
 // ─── 原生模型数据路由 ──────────────────────────────────────────────────────
 
 const modelInfoRoute = () => routes.get('/ollama-console/model-info')
