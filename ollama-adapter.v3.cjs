@@ -17,7 +17,10 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
-const UPSTREAM = { host: '127.0.0.1', port: 11434 };
+const UPSTREAM = {
+  host: process.env.ADAPTER_UPSTREAM_HOST || '127.0.0.1',
+  port: Number(process.env.ADAPTER_UPSTREAM_PORT || 11434),
+};
 const LISTEN_PORT = Number(process.env.ADAPTER_PORT || 11435);
 
 const PROMPTS_DIR =
