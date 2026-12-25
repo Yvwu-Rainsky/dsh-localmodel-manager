@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@local/ollama-console',
+  id: '@local/dsh-localmodel-manager',
   factory(require) {
     const React = require('react')
     const h = React.createElement

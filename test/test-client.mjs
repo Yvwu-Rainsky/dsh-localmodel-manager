@@ -49,7 +49,7 @@ new Function('window', 'require', source)(fakeWindow, name => {
 })
 
 assert.ok(captured, '模块应当注册自己')
-assert.equal(captured.id, '@local/ollama-console')
+assert.equal(captured.id, '@local/dsh-localmodel-manager')
 
 const mod = captured.factory(new Function('name', `if (name === 'react') return arguments[0]`) && (() => React))
 assert.ok(mod, 'factory 应返回模块对象')

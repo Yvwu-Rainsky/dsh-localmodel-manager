@@ -4,7 +4,7 @@ Guidance for coding agents working in this repo.
 
 ## Project
 
-`dsh-ollama-control` — a DeepSeek Harness plugin that adds an Ollama console to
+`dsh-localmodel-manager` — a DeepSeek Harness plugin that adds an Ollama console to
 the DSH web UI: service start/stop, VRAM and resident-model status, and per-model
 system-prompt injection through a local adapter on `127.0.0.1:11435`.
 

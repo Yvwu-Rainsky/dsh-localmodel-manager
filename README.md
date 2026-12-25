@@ -1,4 +1,4 @@
-# dsh-ollama-control
+# dsh-localmodel-manager
 
 给 [DeepSeek Harness](https://github.com/deepseek-ai) 用的 Ollama 控制台。**不使用 Ollama 自带的 agent，只把它的模型接进来。**
 

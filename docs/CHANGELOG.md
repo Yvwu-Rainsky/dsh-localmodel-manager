@@ -1,5 +1,15 @@
 # 变更日志
 
+## 1.4.0 — 2026-12-25
+
+### 改名为 dsh-localmodel-manager
+
+- 包名 `@local/ollama-console` → `@local/dsh-localmodel-manager`
+- 插件行 id `ollama-console` → `localmodel-manager`
+- 客户端模块 id 同步为 `@local/dsh-localmodel-manager`（必须与包名一致）
+- README、AGENTS 标题与 GitHub 仓库名改为 `dsh-localmodel-manager`
+- 路由 `/ollama-console/*`、slot id 与日志文件名保持不变，避免测试和排查脚本一起漂移
+
 ## 1.3.1 — 2026-12-18
 
 ### 侧边栏状态点现在也认 Strata
