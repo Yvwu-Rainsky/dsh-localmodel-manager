@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
     const API = '/ollama-console'
 
     // Shown in the panel footer so a stale browser bundle is obvious at a glance.
-    const BUILD = 'v9-swap-2026-12-05'
+    const BUILD = 'v10-strata-dot-2026-12-18'
 
     // The footer button and the overlay panel live in two different slots, so
     // they cannot share React state. This tiny bus is the whole coupling.
@@ -213,6 +213,20 @@ window.__ModuleLoader__.load({
         body: JSON.stringify({ name }),
       }, 180000)
       return readJson(response, '切换模型')
+    }
+
+    /**
+     * Drive the Strata runtime. These wait for the real outcome — starting loads
+     * a 38 GB model and stopping drains it — so the deadline is minutes, not the
+     * 15 s the Ollama buttons use.
+     */
+    async function postStrata(action, extra = {}, timeoutMs = 260000) {
+      const response = await fetchTimed(`${API}/strata`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action, ...extra }),
+      }, timeoutMs)
+      return readJson(response, `Strata ${action}`)
     }
 
     /**
@@ -447,17 +461,54 @@ window.__ModuleLoader__.load({
     }
 
 
+    /**
+     * Is Strata up, judged from one `strata` status object?
+     *
+     * Two signals, because neither is enough alone: `up` is a TCP probe of the
+     * serve port, and `state` is the CLI's own word. A cold 38 GB load answers
+     * neither for the first half minute, then opens the port before the model
+     * can generate, so a "starting" state must read as running rather than dead.
+     */
+    const STRATA_UP_STATES = new Set(['ready', 'running', 'starting'])
+    function strataRunning(strata) {
+      if (!strata) return false
+      if (strata.up) return true
+      return STRATA_UP_STATES.has(strata.state)
+    }
+
+    /**
+     * Which local runtime is serving, from one /status payload.
+     *
+     * The footer dot answers "can I talk to a local model right now", so it has
+     * to cover Strata as well as Ollama. On this machine the two share one GPU
+     * and never run together — Strata is the one in use — so watching Ollama
+     * alone left the dot red while Strata was answering requests.
+     */
+    function runtimeSummary(status) {
+      const ollama = Boolean(status?.ollama?.up || status?.adapter?.up)
+      const strata = strataRunning(status?.strata)
+      return { ollama, strata, any: ollama || strata }
+    }
+
+    /** Name what is up, so a green dot says which runtime is holding the GPU. */
+    function runtimeTitle({ ollama, strata }) {
+      const up = [ollama ? 'Ollama' : null, strata ? 'Strata' : null].filter(Boolean)
+      if (up.length === 0) return '本地模型控制台 — 全部已停止'
+      if (up.length === 2) return '本地模型控制台 — Ollama 与 Strata 都在运行（会抢显存）'
+      return `本地模型控制台 — ${up[0]} 运行中`
+    }
+
     /** Footer trigger: a status dot plus a label, polling gently for the dot. */
     function FooterButton() {
-      const [anyUp, setAnyUp] = useState(false)
+      const [summary, setSummary] = useState({ ollama: false, strata: false, any: false })
       useEffect(() => {
         let alive = true
         const tick = async () => {
           try {
             const data = await fetchStatus()
-            if (alive) setAnyUp(Boolean(data?.ollama?.up || data?.adapter?.up))
+            if (alive) setSummary(runtimeSummary(data))
           } catch {
-            if (alive) setAnyUp(false)
+            if (alive) setSummary({ ollama: false, strata: false, any: false })
           }
         }
         tick()
@@ -466,12 +517,160 @@ window.__ModuleLoader__.load({
       }, [])
       return h('button', {
         type: 'button',
-        title: anyUp ? 'Ollama 运行中 — 打开控制台' : 'Ollama 已停止 — 打开控制台',
+        title: runtimeTitle(summary),
         onClick: requestOpen,
         style: styles.footBtn,
       },
-        h('span', { style: styles.dot(anyUp) }),
-        h('span', null, 'Ollama'),
+        h('span', { style: styles.dot(summary.any) }),
+        h('span', null, '本地模型'),
+      )
+    }
+
+    /**
+     * Strata tab: the second local runtime.
+     *
+     * Strata serves one big model at a fixed port under an owner host, so this
+     * is a start/stop/restart panel rather than a model picker. The probe button
+     * exists because "the port answers" and "the model answers" are different
+     * claims, and only the second one means the deployment works.
+     */
+    function StrataTab({ status, refresh }) {
+      const [busy, setBusy] = useState('')
+      const [log, setLog] = useState('')
+      const [probe, setProbe] = useState(null)
+      const mounted = useRef(true)
+
+      useEffect(() => {
+        mounted.current = true
+        return () => { mounted.current = false }
+      }, [])
+
+      const strata = status?.strata
+      const state = strata?.state || 'unknown'
+      const up = Boolean(strata?.up)
+      // The CLI's own word is the authority; `up` only says a socket accepted.
+      const running = strataRunning(strata)
+
+      const run = useCallback(async (action) => {
+        setBusy(action)
+        setLog(action === 'start'
+          ? '正在启动 Strata：加载 38 GB 模型，通常需要 30–60 秒…'
+          : action === 'stop'
+            ? '正在停止 Strata：会先排空进行中的请求…'
+            : '正在重启 Strata…')
+        try {
+          const result = await postStrata(action)
+          if (!mounted.current) return
+          if (result.ok === false) {
+            setLog(`失败：${result.error || '未知原因'}`)
+          } else {
+            setLog(action === 'stop'
+              ? '已停止'
+              : `就绪 · ${result.readiness || result.state || 'ready'}${result.apiUrl ? ` · ${result.apiUrl}` : ''}`)
+          }
+        } catch (error) {
+          if (mounted.current) setLog(`失败：${error && error.message ? error.message : error}`)
+        } finally {
+          if (mounted.current) setBusy('')
+          if (typeof refresh === 'function') setTimeout(() => { void refresh() }, 800)
+        }
+      }, [refresh])
+
+      const runProbe = useCallback(async () => {
+        setBusy('probe')
+        setLog('正在发送真实请求，首次会读盘，可能需要十几秒…')
+        setProbe(null)
+        try {
+          const result = await postStrata('probe', {}, 200000)
+          if (!mounted.current) return
+          setProbe(result)
+          setLog(`真实请求成功：${result.seconds ? result.seconds.toFixed(1) : '?'} 秒`)
+        } catch (error) {
+          if (mounted.current) setLog(`请求失败：${error && error.message ? error.message : error}`)
+        } finally {
+          if (mounted.current) setBusy('')
+        }
+      }, [])
+
+      if (!strata) {
+        return h('div', { style: { opacity: 0.6, fontSize: 12, padding: '10px 0' } }, '加载中…')
+      }
+
+      return h('div', null,
+        h('div', { style: styles.row },
+          h('span', { style: styles.label }, `Strata 服务 (${strata.port})`),
+          h('span', { style: styles.pill },
+            // Green while the CLI says starting, not only once the port opens:
+            // a 38 GB load leaves the socket closed for the first half minute,
+            // and a red dot during a healthy start reads as a failure.
+            h('span', { style: styles.dot(up || running) }),
+            h('span', null, up ? '端口有响应' : running ? `${state}（端口未开）` : '未监听'),
+          ),
+        ),
+        h('div', { style: styles.row },
+          h('span', { style: styles.label }, '运行时状态'),
+          h('span', { style: styles.mono }, state),
+        ),
+        strata.modelState
+          ? h('div', { style: styles.row },
+              h('span', { style: styles.label }, '模型'),
+              h('span', { style: styles.mono }, strata.modelState),
+            )
+          : null,
+        strata.apiUrl
+          ? h('div', { style: styles.row },
+              h('span', { style: styles.label }, 'API'),
+              h('span', { style: styles.mono }, `${strata.apiUrl}/v1`),
+            )
+          : null,
+        h('div', { style: styles.row },
+          h('span', { style: styles.label }, 'Profile'),
+          h('span', { style: styles.mono }, strata.profile),
+        ),
+
+        strata.error
+          ? h('div', { style: styles.errorText }, `读取状态失败：${strata.error}`)
+          : null,
+        strata.available === false
+          ? h('div', { style: styles.errorText }, `找不到 ${strata.cmd}`)
+          : null,
+
+        h('div', { style: { ...styles.hint, marginTop: 10, lineHeight: 1.7 } },
+          'Strata 由 `strata runtime` 作为后台服务管理，控制台只负责启停；模型与上下文写在 profile 里。'),
+
+        log ? h('div', { style: styles.log }, log) : null,
+
+        probe
+          ? h('div', { style: styles.section },
+              h('div', { style: { ...styles.label, marginBottom: 6 } }, '真实请求结果'),
+              h('div', { style: { ...styles.mono, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12 } },
+                (probe.content || probe.reasoning || '(空)').slice(0, 500)),
+              probe.timings
+                ? h('div', { style: { ...styles.hint, marginTop: 6 } },
+                    `decode ${probe.timings.predicted_per_second ? probe.timings.predicted_per_second.toFixed(1) : '?'} tok/s · ` +
+                    `prompt ${probe.timings.prompt_per_second ? probe.timings.prompt_per_second.toFixed(1) : '?'} tok/s`)
+                : null,
+            )
+          : null,
+
+        h('div', { style: styles.actions },
+          h('button', {
+            type: 'button', style: styles.btn(true),
+            disabled: Boolean(busy) || running, onClick: () => run('start'),
+          }, busy === 'start' ? '启动中…' : '启动 Strata'),
+          h('button', {
+            type: 'button', style: styles.btn(false),
+            disabled: Boolean(busy) || !running, onClick: () => run('stop'),
+          }, busy === 'stop' ? '停止中…' : '停止'),
+          h('button', {
+            type: 'button', style: styles.btn(false),
+            disabled: Boolean(busy) || !running, onClick: () => run('restart'),
+          }, busy === 'restart' ? '重启中…' : '重启'),
+          h('button', {
+            type: 'button', style: styles.btn(false),
+            disabled: Boolean(busy) || !up, onClick: runProbe,
+          }, busy === 'probe' ? '请求中…' : '测试请求'),
+        ),
       )
     }
 
@@ -624,7 +823,14 @@ window.__ModuleLoader__.load({
 
       const ollamaUp = Boolean(status?.ollama?.up)
       const adapterUp = Boolean(status?.adapter?.up)
+      // Ollama-only: this gates the Ollama "停止" button, which kills ollama.exe
+      // and the adapter. Folding Strata in here would leave that button live
+      // while nothing Ollama-related is running.
       const anyUp = ollamaUp || adapterUp
+      // Strata is a separate runtime with its own tab and its own controls; the
+      // Ollama tab only reports it so a green footer dot is never unexplained.
+      const strataState = status?.strata?.state
+      const strataUp = strataRunning(status?.strata)
       const gpu = status?.gpu
       const models = Array.isArray(status?.models) ? status.models : []
       const installed = Array.isArray(status?.installed) ? status.installed : []
@@ -632,7 +838,7 @@ window.__ModuleLoader__.load({
       return h('div', { style: styles.overlay, onClick: () => setOpen(false) },
         h('div', { style: { ...styles.card, width: 560 }, onClick: e => e.stopPropagation() },
           h('div', { style: styles.header },
-            h('span', { style: styles.title }, 'Ollama 本地模型控制台'),
+            h('span', { style: styles.title }, '本地模型控制台'),
             h('button', {
               type: 'button', style: styles.close,
               onClick: () => setOpen(false), title: '关闭',
@@ -643,7 +849,11 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button', style: styles.tab(tab === 'status'),
               onClick: () => setTab('status'),
-            }, '状态'),
+            }, 'Ollama'),
+            h('button', {
+              type: 'button', style: styles.tab(tab === 'strata'),
+              onClick: () => { setTab('strata'); setNotice('') },
+            }, 'Strata'),
             h('button', {
               type: 'button', style: styles.tab(tab === 'prompts'),
               onClick: () => { setTab('prompts'); setNotice('') },
@@ -652,6 +862,8 @@ window.__ModuleLoader__.load({
 
           tab === 'prompts'
             ? h(PromptsTab, { onNotice: setNotice })
+            : tab === 'strata'
+            ? h(StrataTab, { status, refresh })
             : h('div', null,
 
           h('div', { style: styles.row },
@@ -666,6 +878,17 @@ window.__ModuleLoader__.load({
             h('span', { style: styles.pill },
               h('span', { style: styles.dot(adapterUp) }),
               h('span', null, adapterUp ? '运行中' : '已停止'),
+            ),
+          ),
+          // The footer dot covers both runtimes, so this tab names the other one
+          // instead of leaving a green dot unexplained while Ollama is stopped.
+          h('div', { style: styles.row },
+            h('span', { style: styles.label }, `Strata 服务 (${status?.strata?.port ?? 8080})`),
+            h('span', { style: styles.pill },
+              h('span', { style: styles.dot(strataUp) }),
+              h('span', null, strataUp
+                ? (strataState && strataState !== 'unknown' ? `运行中 · ${strataState}` : '运行中')
+                : '已停止'),
             ),
           ),
           gpu

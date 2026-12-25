@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Ollama console",
-    "description": "Start and stop the local Ollama server and its adapter proxy, and watch port health, VRAM use, and resident models from the sidebar footer."
+    "title": "Local model console",
+    "description": "Start and stop the local Ollama and Strata runtimes from the sidebar footer, and watch port health, VRAM use, resident models, and per-model system prompts."
   }
 }

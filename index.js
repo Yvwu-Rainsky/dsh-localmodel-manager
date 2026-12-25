@@ -25,6 +25,29 @@ const OLLAMA_PORT = Number(process.env.OLLAMA_PORT) || 11434
 const ADAPTER_PORT = Number(process.env.OLLAMA_ADAPTER_PORT) || 11435
 
 /**
+ * Strata, the second local runtime this console drives.
+ *
+ * `strata runtime` is the managed form: it starts a background service under a
+ * local owner host, keeps serving after the caller exits, and is stopped by
+ * `strata runtime stop`. That is what makes it safe to drive from a button here
+ * — a plain `strata serve` would die with the console's own terminal.
+ *
+ * It addresses a *saved profile name*, not a config path, so a profile has to
+ * exist (`strata profile create <name> --from-config <run config>`).
+ */
+const STRATA_HOME = process.env.STRATA_HOME || 'D:\\strata'
+const STRATA_CMD = path.join(STRATA_HOME, 'bin', 'strata.cmd')
+const STRATA_PROFILE = process.env.STRATA_PROFILE_NAME || 'qwen4-local'
+const STRATA_SERVE_PORT = Number(process.env.STRATA_CONSOLE_PORT) || 8080
+
+/**
+ * `strata runtime start` loads the model before it answers, and a cold 38 GB
+ * model on a spinning-up GPU takes tens of seconds. The host holds a deadline
+ * well past the 180 s wait it asks Strata for.
+ */
+const STRATA_TIMEOUT_MS = 260_000
+
+/**
  * Root directory of the local Ollama installation. Set OLLAMA_HOME to point
  * somewhere else; the default matches the portable-zip layout used here.
  */
@@ -288,6 +311,126 @@ function normaliseTag(name) {
   const text = String(name || '').trim().toLowerCase()
   if (!text) return ''
   return text.includes(':') ? text : `${text}:latest`
+}
+
+// ─── Strata ─────────────────────────────────────────────────────────────────
+//
+// Strata is driven through its CLI, not an HTTP API: the CLI owns the owner
+// host, the profile store and the shutdown handshake, and reimplementing any of
+// that here would drift from the installed version. Every call below runs
+// `strata ... --output json` and reads the one JSON object it prints.
+
+/** Run the Strata CLI and parse its JSON answer. Never rejects. */
+function runStrata(args, timeoutMs = STRATA_TIMEOUT_MS) {
+  return new Promise(resolve => {
+    const chunks = []
+    let child
+    try {
+      // cmd.exe /c rather than spawning the .cmd directly: Node refuses to spawn
+      // a batch file without a shell on Windows (EINVAL since the 18.20 fix).
+      child = spawn('cmd.exe', ['/c', STRATA_CMD, ...args], { windowsHide: true })
+    } catch (error) {
+      resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    const timer = setTimeout(() => {
+      child.kill()
+      resolve({ ok: false, error: `strata ${args[0]} 超过 ${Math.round(timeoutMs / 1000)} 秒未返回` })
+    }, timeoutMs)
+    child.stdout.on('data', chunk => chunks.push(chunk.toString()))
+    child.stderr.on('data', chunk => chunks.push(chunk.toString()))
+    child.on('error', error => {
+      clearTimeout(timer)
+      resolve({ ok: false, error: error.message })
+    })
+    child.on('close', code => {
+      clearTimeout(timer)
+      const text = chunks.join('').trim()
+      // The CLI prints one JSON object on stdout for --output json; a warning may
+      // precede it on stderr, so take the last JSON-looking line.
+      const line = text
+        .split(/\r?\n/)
+        .map(part => part.trim())
+        .filter(part => part.startsWith('{'))
+        .pop()
+      if (!line) {
+        resolve({ ok: false, error: text.slice(-400) || `exit ${code}` })
+        return
+      }
+      try {
+        resolve({ ok: true, data: JSON.parse(line) })
+      } catch (error) {
+        resolve({ ok: false, error: `strata 输出不是 JSON: ${error.message}` })
+      }
+    })
+  })
+}
+
+/**
+ * Read what the Strata runtime is doing, without trusting its JSON alone.
+ *
+ * The CLI's `state` is the authority for the managed instance; the HTTP probe
+ * answers a different question ("is something serving on 8080 right now?") and
+ * the two disagree while an instance is starting or draining. Both are reported
+ * so the panel can say which.
+ */
+async function readStrata() {
+  const [status, serving] = await Promise.all([
+    runStrata(['runtime', 'status', '--profile', STRATA_PROFILE, '--output', 'json'], 30_000),
+    probePort(STRATA_SERVE_PORT),
+  ])
+  if (!status.ok) {
+    return {
+      profile: STRATA_PROFILE,
+      port: STRATA_SERVE_PORT,
+      cmd: STRATA_CMD,
+      available: fs.existsSync(STRATA_CMD),
+      state: 'unknown',
+      up: serving,
+      error: status.error,
+    }
+  }
+  const data = status.data || {}
+  const state = typeof data.state === 'string' ? data.state : 'unknown'
+  return {
+    profile: STRATA_PROFILE,
+    port: STRATA_SERVE_PORT,
+    cmd: STRATA_CMD,
+    available: true,
+    state,
+    up: serving,
+    modelState: data.model_state ?? null,
+    readiness: data.readiness_state ?? null,
+    apiUrl: data.api_url ?? null,
+    instanceId: data.instance_id ?? null,
+    ownerId: data.owner_id ?? null,
+    // Only the CLI knows this: the HTTP port answers before generation is ready.
+    generationReady: data.generation_ready === true,
+  }
+}
+
+/** Ask Strata for a model reply, so "running" can be told apart from "answering". */
+async function strataGenerate(prompt, maxTokens = 32) {
+  const response = await fetch(`http://127.0.0.1:${STRATA_SERVE_PORT}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'qwen4-35b-a3b-gsq-rco-iq3_xxs',
+      messages: [{ role: 'user', content: prompt }],
+      max_tokens: maxTokens,
+      temperature: 0.2,
+    }),
+    signal: AbortSignal.timeout(180_000),
+  })
+  const text = await response.text()
+  if (!response.ok) throw new Error(`HTTP ${response.status}: ${text.slice(0, 300)}`)
+  const body = JSON.parse(text)
+  const message = body?.choices?.[0]?.message ?? {}
+  return {
+    content: message.content ?? '',
+    reasoning: message.reasoning_content ?? '',
+    timings: body?.timings ?? null,
+  }
 }
 
 /** Ask NVIDIA for used and total VRAM in MiB; returns null when unavailable. */
@@ -670,6 +813,10 @@ export function apply(ctx) {
             // after the file was edited by hand.
             thinking: readThinking(),
             gpu,
+            // The other local runtime this console drives. Read here, in the
+            // same poll, so the panel never shows one runtime and stale data
+            // for the other.
+            strata: await readStrata(),
             checkedAt: Date.now(),
           })
         } catch (error) {
@@ -705,6 +852,134 @@ export function apply(ctx) {
           log(`stop -> ${result.ok ? 'ok' : 'failed'}: ${result.output.replace(/\s+/g, ' ').slice(0, 200)}`)
         })
         sendJson(response, 202, { ok: true, accepted: 'stop', note: '已在后台执行，稍后看状态' })
+      },
+    })
+
+    // ─── Strata control ─────────────────────────────────────────────────────
+    //
+    // One route per verb, dispatched inside the handler: the registry keys
+    // uniqueness on (kind, path) and ignores `method`.
+    //
+    // Unlike the Ollama routes these answer only when the work is DONE. Starting
+    // Strata is 40 s of model loading and stopping is a drain; a 202 here would
+    // leave the panel guessing whether the button worked, and the CLI already
+    // reports a definite outcome.
+    const disposeStrata = ctx.webServer.register({
+      kind: 'exact',
+      path: '/ollama-console/strata',
+      handler: async (request, response) => {
+        const verb = (request.method || 'GET').toUpperCase()
+
+        if (verb === 'GET') {
+          try {
+            sendJson(response, 200, await readStrata())
+          } catch (error) {
+            sendJson(response, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
+          }
+          return
+        }
+        if (verb !== 'POST') {
+          sendJson(response, 405, { ok: false, error: `不支持的 method: ${verb}` })
+          return
+        }
+
+        const body = await readJsonBody(request)
+        const action = typeof body?.action === 'string' ? body.action : ''
+
+        try {
+          if (action === 'start') {
+            log(`strata start (profile ${STRATA_PROFILE})`)
+            const result = await runStrata([
+              'runtime', 'start',
+              '--profile', STRATA_PROFILE,
+              '--wait', '180',
+              '--output', 'json',
+            ])
+            const data = result.data || {}
+            const ok = result.ok && data.ok !== false
+            log(`strata start -> ${ok ? 'ok' : 'failed'}: ${JSON.stringify(data).slice(0, 200)}`)
+            sendJson(response, ok ? 200 : 500, {
+              ok,
+              action: 'start',
+              state: data.state ?? null,
+              readiness: data.readiness_state ?? null,
+              apiUrl: data.api_url ?? null,
+              error: ok ? null : (data?.error?.message || result.error || '启动失败'),
+              strata: await readStrata(),
+            })
+            return
+          }
+
+          if (action === 'stop') {
+            log(`strata stop (profile ${STRATA_PROFILE})`)
+            const result = await runStrata([
+              'runtime', 'stop',
+              '--profile', STRATA_PROFILE,
+              '--output', 'json',
+            ], 120_000)
+            const data = result.data || {}
+            const ok = result.ok && data.ok !== false
+            log(`strata stop -> ${ok ? 'ok' : 'failed'}`)
+            sendJson(response, ok ? 200 : 500, {
+              ok,
+              action: 'stop',
+              state: data.state ?? null,
+              error: ok ? null : (data?.error?.message || result.error || '停止失败'),
+              strata: await readStrata(),
+            })
+            return
+          }
+
+          if (action === 'restart') {
+            log(`strata restart (profile ${STRATA_PROFILE})`)
+            const result = await runStrata([
+              'runtime', 'restart',
+              '--profile', STRATA_PROFILE,
+              '--wait', '180',
+              '--output', 'json',
+            ])
+            const data = result.data || {}
+            const ok = result.ok && data.ok !== false
+            log(`strata restart -> ${ok ? 'ok' : 'failed'}`)
+            sendJson(response, ok ? 200 : 500, {
+              ok,
+              action: 'restart',
+              state: data.state ?? null,
+              apiUrl: data.api_url ?? null,
+              error: ok ? null : (data?.error?.message || result.error || '重启失败'),
+              strata: await readStrata(),
+            })
+            return
+          }
+
+          if (action === 'probe') {
+            // A real request, because "the port is open" and "the model answers"
+            // are different claims and only the second one is worth reporting.
+            const prompt = typeof body?.prompt === 'string' && body.prompt.trim()
+              ? body.prompt.trim()
+              : '用一句话回答：1+1等于几？'
+            const started = Date.now()
+            const reply = await strataGenerate(prompt, 64)
+            const seconds = (Date.now() - started) / 1000
+            log(`strata probe -> ${seconds.toFixed(1)}s, ${reply.content.slice(0, 60)}`)
+            sendJson(response, 200, {
+              ok: true,
+              action: 'probe',
+              seconds,
+              prompt,
+              content: reply.content,
+              reasoning: reply.reasoning,
+              timings: reply.timings,
+            })
+            return
+          }
+
+          sendJson(response, 400, { ok: false, error: `未知 action: ${action || '(空)'}` })
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          log(`strata ${action} -> failed: ${message}`)
+          sendJson(response, 500, { ok: false, error: message })
+        }
       },
     })
 
@@ -865,6 +1140,7 @@ export function apply(ctx) {
       disposeStatus()
       disposeStart()
       disposeStop()
+      disposeStrata()
       disposeModels()
       disposePrompts()
       disposeOpenPrompts()

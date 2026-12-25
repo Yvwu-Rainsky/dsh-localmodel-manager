@@ -28,10 +28,14 @@ Qwen3.5 thinks by default, burns the whole budget on reasoning, and returns an e
 ## 功能 / What you get
 
 - 侧边栏面板：启动 / 停止 Ollama，看显存和已加载模型
+- 侧边栏左下角的状态点覆盖 **Ollama 和 Strata 两个运行时**，任一在跑就是绿的，
+  鼠标悬停会说清是哪一个
 - 每个模型一份 system prompt，改文本文件即生效
 - 面板只负责打开和预览文件，不写文件
 
 - Sidebar panel: start/stop Ollama, watch VRAM and resident models
+- The sidebar dot covers **both runtimes** — Ollama and Strata — and names which
+  one is up on hover
 - One system prompt per model, edited as a plain text file
 - The panel opens and previews files; it never writes them
 
@@ -338,6 +342,57 @@ See [docs/TROUBLESHOOT.md](docs/TROUBLESHOOT.md) for the environment-difference 
 | `POST /ollama-console/open` | 打开文件或目录 / open a file or the directory |
 | `GET /ollama-console/status` | 服务状态、显存、已加载模型 |
 | `POST /ollama-console/start` / `stop` | 启动 / 停止 Ollama |
+| `GET /ollama-console/strata` | Strata 运行时状态（profile、state、端口、是否就绪） |
+| `POST /ollama-console/strata` | `action` = `start` / `stop` / `restart` / `probe` |
+
+---
+
+## Strata / 第二个本地运行时
+
+面板除了 Ollama，还能启停 **Strata**（`D:\strata`）。两者是独立的本地推理服务，
+各自占端口、各自吃显存 —— 8 GB 的卡上不要同时开。
+
+### 为什么走 CLI 而不是 HTTP
+
+Strata 的 HTTP 端口只说明「有东西在监听」，不说明模型能不能回答。启动、停止、
+profile 存储和优雅关闭的握手都在 CLI 的 owner host 里；在这里重写一遍只会跟
+装好的版本漂移。所以面板执行的是：
+
+```powershell
+strata runtime start   --profile qwen4-local --wait 180 --output json
+strata runtime stop    --profile qwen4-local --output json
+strata runtime restart --profile qwen4-local --wait 180 --output json
+```
+
+`runtime` 是**后台服务**形式：进程在控制台关掉后继续跑，由 `runtime stop` 收走。
+普通的 `strata serve` 会跟着终端一起死，不适合按钮驱动。
+
+### 前置条件
+
+`runtime` 只认**已保存的 profile 名**，不认配置文件路径：
+
+```powershell
+strata profile create qwen4-local --from-config "D:\strata\strata-qwen4-35b-a3b-gsq-rco-iq3_xxs.json"
+```
+
+### 环境变量
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `STRATA_HOME` | `D:\strata` | Strata 安装目录（找 `bin\strata.cmd`） |
+| `STRATA_PROFILE_NAME` | `qwen4-local` | 要控制的 profile 名 |
+| `STRATA_CONSOLE_PORT` | `8080` | 探测端口 |
+
+### 「测试请求」按钮
+
+它发的是**真实**的 `/v1/chat/completions`，不是 ping。因为「端口通」和「模型能回答」
+是两件事，只有后者算部署成功。首次请求要读盘，十几秒是正常的。
+
+### DSH provider
+
+Strata 以 OpenAI 兼容接口暴露在 `http://127.0.0.1:8080/v1`，在 profile 的
+`cordis.patch.yml` 里注册为 `strata` provider（见 `dsh-llm-pi-ai` 的 `providers` 段），
+模型 id 是 `qwen4-35b-a3b-gsq-rco-iq3_xxs`，上下文 65536。
 
 ---
 
