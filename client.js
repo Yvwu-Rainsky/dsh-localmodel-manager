@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
     const API = '/ollama-console'
 
     // Shown in the panel footer so a stale browser bundle is obvious at a glance.
-    const BUILD = 'v12-model-data-2026-12-25'
+    const BUILD = 'v13-fixed-height-2026-12-25'
 
     // The footer button and the overlay panel live in two different slots, so
     // they cannot share React state. This tiny bus is the whole coupling.
@@ -25,16 +25,22 @@ window.__ModuleLoader__.load({
       },
       card: {
         width: 430, maxWidth: 'calc(100vw - 32px)',
+        // 固定高度：面板不随标签页内容长高/变矮，内容超出时由 body 内部滚动。
+        height: 'min(680px, calc(100vh - 48px))',
+        maxHeight: 'calc(100vh - 48px)',
+        display: 'flex', flexDirection: 'column',
         background: 'var(--dsw-surface, #1f2430)',
         color: 'var(--dsw-text, #e8ecf3)',
         borderRadius: 12, padding: 18,
         border: '1px solid var(--dsw-border, rgba(255,255,255,0.12))',
         boxShadow: '0 24px 60px rgba(0,0,0,0.45)',
         fontSize: 13, lineHeight: 1.5,
+        overflow: 'hidden',
       },
       header: {
         display: 'flex', alignItems: 'center',
         justifyContent: 'space-between', marginBottom: 14,
+        flex: '0 0 auto',
       },
       title: { fontSize: 15, fontWeight: 600 },
       close: {
@@ -82,6 +88,12 @@ window.__ModuleLoader__.load({
         display: 'flex', gap: 4, marginBottom: 12,
         borderBottom: '1px solid var(--dsw-border, rgba(255,255,255,0.1))',
         paddingBottom: 8,
+        flex: '0 0 auto', flexWrap: 'wrap',
+      },
+      // 标签页内容区：固定高度由 card 决定，溢出用滚轮滚动。
+      body: {
+        flex: '1 1 auto', minHeight: 0, overflowY: 'auto',
+        paddingRight: 4,
       },
       tab: (active) => ({
         padding: '5px 12px', borderRadius: 6, cursor: 'pointer',
@@ -1252,6 +1264,9 @@ window.__ModuleLoader__.load({
             }, '默认提示词'),
           ),
 
+          // Fixed-height body: the card never grows or shrinks per tab; long
+          // content scrolls with the wheel inside this box.
+          h('div', { style: styles.body },
           tab === 'prompts'
             ? h(PromptsTab, { onNotice: setNotice })
             : tab === 'strata'
@@ -1431,7 +1446,8 @@ window.__ModuleLoader__.load({
               disabled: Boolean(busy), onClick: refresh,
             }, '刷新'),
           ),
-            ),
+          ),
+          ),
 
           notice ? h('div', { style: { ...styles.saved, marginTop: 8 } }, notice) : null,
           h('div', {
